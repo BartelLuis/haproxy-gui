@@ -122,17 +122,22 @@ def list_audit(user=Depends(auth.require_role("admin")), limit: int = 200):
 
 
 # ---------------- MFA (TOTP) ----------------
+# Eigener Router: MFA-Selbstverwaltung ist für alle angemeldeten lokalen
+# Benutzer möglich (der users.router oben ist global admin-only).
+
+mfa_router = APIRouter(prefix="/api", tags=["users"])
+
 
 class TotpConfirmIn(BaseModel):
     code: str
 
 
-@router.get("/users/me/mfa")
+@mfa_router.get("/users/me/mfa")
 def mfa_status(user=Depends(auth.require_auth)):
     return {"enabled": totpsvc.is_enabled(user["id"])}
 
 
-@router.post("/users/me/mfa/setup")
+@mfa_router.post("/users/me/mfa/setup")
 def mfa_setup(user=Depends(auth.require_auth)):
     if user["id"] <= 0:
         raise HTTPException(400, "MFA nur für lokale Benutzer")
@@ -145,7 +150,7 @@ def mfa_setup(user=Depends(auth.require_auth)):
     }
 
 
-@router.post("/users/me/mfa/confirm")
+@mfa_router.post("/users/me/mfa/confirm")
 def mfa_confirm(body: TotpConfirmIn, user=Depends(auth.require_auth)):
     ok, msg = totpsvc.confirm_setup(user["id"], body.code)
     if ok:
@@ -153,7 +158,7 @@ def mfa_confirm(body: TotpConfirmIn, user=Depends(auth.require_auth)):
     return {"ok": ok, "message": msg}
 
 
-@router.post("/users/me/mfa/disable")
+@mfa_router.post("/users/me/mfa/disable")
 def mfa_disable(body: TotpConfirmIn, user=Depends(auth.require_auth)):
     # Zum Deaktivieren muss der aktuelle Code bestätigt werden
     if totpsvc.is_enabled(user["id"]) and not totpsvc.verify(user["id"], body.code):

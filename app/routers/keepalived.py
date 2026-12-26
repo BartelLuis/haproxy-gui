@@ -39,12 +39,21 @@ def _get_cluster(cid):
 @router.get("")
 def get_keepalived(cid: int, user=Depends(auth.require_auth)):
     _get_cluster(cid)
-    return ksvc.get_cluster_config(cid)
+    data = ksvc.get_cluster_config(cid)
+    # Klartext-Passwort nicht an Clients ausliefern
+    if data["config"].get("auth_pass"):
+        data["config"] = {**data["config"], "auth_pass": "***"}
+    return data
 
 
 @router.put("")
 def put_keepalived(cid: int, body: KeepalivedIn, user=Depends(auth.require_auth)):
     _get_cluster(cid)
+    # Maskiertes Passwort aus GET -> vorhandenes beibehalten
+    if body.auth_pass == "***":
+        body.auth_pass = (
+            ksvc.get_cluster_config(cid)["config"].get("auth_pass") or ""
+        )
     if not 1 <= body.vr_id <= 255:
         raise HTTPException(400, "Virtual Router ID muss zwischen 1 und 255 liegen")
     if len(body.auth_pass) > 8:
@@ -94,7 +103,8 @@ def put_keepalived(cid: int, body: KeepalivedIn, user=Depends(auth.require_auth)
 
 
 @router.get("/preview")
-def preview(cid: int, nid: int, user=Depends(auth.require_auth)):
+def preview(cid: int, nid: int, user=Depends(auth.require_role("operator"))):
+    # Preview enthält das VRRP-Auth-Passwort im Klartext -> nur für Operator+
     cluster = _get_cluster(cid)
     node = dbmod.one("SELECT * FROM nodes WHERE id = ? AND cluster_id = ?", (nid, cid))
     if not node:
