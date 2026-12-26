@@ -226,7 +226,11 @@ def validate_provider_config(provider, cfg):
             value = cleaned.get(key)
             if value is None:
                 continue
-            if not value.isdigit() or not low <= int(value) <= high:
+            if (
+                not value.isascii()
+                or not value.isdigit()
+                or not low <= int(value) <= high
+            ):
                 raise ValueError(
                     f"ClouDNS: {key} muss eine Anzahl Sekunden"
                     f" zwischen {low} und {high} sein"

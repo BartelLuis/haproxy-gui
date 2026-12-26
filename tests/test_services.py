@@ -349,8 +349,10 @@ def test_validate_provider_config_cloudns_requires_id_and_password(env):
     ("CLOUDNS_PROPAGATION_TIMEOUT", "9000"),
     ("CLOUDNS_PROPAGATION_TIMEOUT", "abc"),
     ("CLOUDNS_PROPAGATION_TIMEOUT", "5"),
+    ("CLOUDNS_PROPAGATION_TIMEOUT", "١٥"),
     ("CLOUDNS_POLLING_INTERVAL", "0"),
     ("CLOUDNS_POLLING_INTERVAL", "1;2"),
+    ("CLOUDNS_POLLING_INTERVAL", "𝟏𝟓"),
 ])
 def test_validate_provider_config_cloudns_rejects_bad_sync_values(env, key, value):
     from app.services import certs as certsvc
