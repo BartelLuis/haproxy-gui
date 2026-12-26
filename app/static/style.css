@@ -325,3 +325,19 @@ label.check input { width: auto; margin: 0; }
   word-break: break-all;
   user-select: all;
 }
+
+/* Statistik-Verlauf (SVG-Charts) */
+.chart { margin: 6px 0 16px; }
+.chart svg {
+  width: 100%;
+  height: 130px;
+  display: block;
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.chart-line { fill: none; stroke: var(--accent); stroke-width: 2; }
+.chart-area { fill: rgba(77, 159, 255, 0.12); }
+.chart-grid { stroke: var(--border); stroke-width: 1; }
+.chart-tick { fill: var(--muted); font-size: 10px; }
+.chart-caption { font-size: 11px; color: var(--muted); margin-top: 3px; }

@@ -915,26 +915,45 @@ def test_verify_online_retries_until_success(env, monkeypatch):
 def test_ensure_online_after_reload_rolls_back_on_dead_node(env, monkeypatch):
     from app.services import deploy as deploysvc
 
-    monkeypatch.setattr(deploysvc, "_verify_online", lambda node: None)
+    monkeypatch.setattr(deploysvc, "_verify_online", lambda node, attempts=None: None)
     log = []
     rolled = []
     error = deploysvc._ensure_online_after_reload(
-        {}, log, lambda: rolled.append(1) or True
+        {}, log, lambda: rolled.append(1) or True, was_online=True
     )
     assert rolled == [1]
     assert error and "Rollback" in error
 
     # Rollback schlägt fehl -> entsprechende Rückmeldung
     error = deploysvc._ensure_online_after_reload(
-        {}, log, lambda: rolled.append(2) or False
+        {}, log, lambda: rolled.append(2) or False, was_online=True
     )
     assert "Rollback fehlgeschlagen" in error
 
     # Node antwortet direkt -> kein Rollback
-    monkeypatch.setattr(deploysvc, "_verify_online", lambda node: {"Version": "x"})
+    monkeypatch.setattr(
+        deploysvc, "_verify_online", lambda node, attempts=None: {"Version": "x"}
+    )
     log.clear()
-    assert deploysvc._ensure_online_after_reload({}, log, lambda: False) is None
+    assert deploysvc._ensure_online_after_reload(
+        {}, log, lambda: False, was_online=True
+    ) is None
     assert rolled[-1] == 2
+
+
+def test_ensure_online_skips_rollback_when_node_was_offline_before(env, monkeypatch):
+    from app.services import deploy as deploysvc
+
+    # Runtime-Socket war auch vor dem Deploy nicht erreichbar:
+    # kein Rollback, Deploy gilt trotzdem als erfolgreich.
+    monkeypatch.setattr(deploysvc, "_verify_online", lambda node, attempts=None: None)
+    log = []
+    rolled = []
+    assert deploysvc._ensure_online_after_reload(
+        {}, log, lambda: rolled.append(1) or True, was_online=False
+    ) is None
+    assert rolled == []
+    assert any("kein Rollback" in line for line in log)
 
 
 def test_deploy_diff_endpoint_reports_changes(env, cluster, monkeypatch):

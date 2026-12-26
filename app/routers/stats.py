@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import logging
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -153,6 +154,27 @@ def list_maps(nid: int):
         return {"ok": True, "maps": _parse_maps(runtimesvc.runtime_cmd(node, "show map"))}
     except Exception:
         return {"ok": False, "error": "Interner Fehler", "maps": []}
+
+
+@router.get("/stats/nodes/{nid}/history")
+def node_history(nid: int, minutes: int = 60):
+    """Aggregierte Statistik-Historie eines Nodes (1-Minuten-Buckets)."""
+    node = dbmod.one("SELECT * FROM nodes WHERE id = ?", (nid,))
+    if not node:
+        raise HTTPException(404, "Node nicht gefunden")
+    minutes = max(5, min(int(minutes or 60), 1440))
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    rows = dbmod.q(
+        "SELECT strftime('%Y-%m-%d %H:%M', ts) AS bucket, item_type, pxname, svname,"
+        " CAST(AVG(scur) AS INTEGER) AS scur, CAST(AVG(rate) AS INTEGER) AS rate,"
+        " MAX(hrsp_5xx) AS hrsp_5xx, MAX(bin) AS bin, MAX(bout) AS bout"
+        " FROM stats_samples WHERE node_id = ? AND ts >= ?"
+        " GROUP BY bucket, item_type, pxname, svname ORDER BY bucket",
+        (nid, cutoff),
+    )
+    return {"ok": True, "minutes": minutes, "series": rows}
 
 
 @router.get("/stats/nodes/{nid}/maps/{map_id}/entries")

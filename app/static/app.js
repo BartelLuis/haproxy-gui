@@ -308,6 +308,7 @@
                     : `<span class="error-text">${esc(n.error || "offline")}</span>`
                 }
                 <button class="btn sm" onclick="App.showMetrics(${n.id}, '${js(n.name)}')">Metriken</button>
+                <button class="btn sm" onclick="App.showHistory(${n.id}, '${js(n.name)}')">Verlauf</button>
               </div>`
               )
               .join("")}
@@ -1507,6 +1508,106 @@
     } catch (e) {
       $(".modal-body", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
     }
+  };
+
+  // ---------------- Statistik-Verlauf ----------------
+  function historyChart(points, label, color) {
+    if (!points.length)
+      return `<div class="chart"><div class="muted">Keine Daten für ${esc(label)}.</div></div>`;
+    const w = 600, h = 150, padL = 34, padR = 8, padT = 10, padB = 18;
+    const max = Math.max(...points.map((p) => p.v), 1);
+    const n = points.length;
+    const x = (i) =>
+      n === 1 ? (w - padL - padR) / 2 + padL : padL + (i * (w - padL - padR)) / (n - 1);
+    const y = (v) => padT + (1 - v / max) * (h - padT - padB);
+    const path = points
+      .map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`)
+      .join("");
+    const area = `${path}L${x(n - 1).toFixed(1)},${y(0).toFixed(1)}L${x(0).toFixed(1)},${y(0).toFixed(1)}Z`;
+    const fmt = (v) =>
+      v >= 1e9 ? (v / 1e9).toFixed(1) + "G"
+        : v >= 1e6 ? (v / 1e6).toFixed(1) + "M"
+        : v >= 1e4 ? (v / 1e3).toFixed(0) + "k"
+        : String(Math.round(v));
+    return `<div class="chart">
+      <svg viewBox="0 0 ${w} ${h}">
+        <line x1="${padL}" y1="${y(max).toFixed(1)}" x2="${w - padR}" y2="${y(max).toFixed(1)}" class="chart-grid"></line>
+        <text x="2" y="${(y(max) + 4).toFixed(1)}" class="chart-tick">${fmt(max)}</text>
+        <text x="2" y="${(y(0) + 4).toFixed(1)}" class="chart-tick">0</text>
+        <text x="${padL}" y="${h - 4}" class="chart-tick">${esc(points[0].t)}</text>
+        <text x="${w - padR}" y="${h - 4}" class="chart-tick" text-anchor="end">${esc(points[n - 1].t)}</text>
+        <path class="chart-area" d="${area}"></path>
+        <path class="chart-line" ${color ? `style="stroke:${color}"` : ""} d="${path}"></path>
+      </svg>
+      <div class="chart-caption">${esc(label)} · Ø ${(points.reduce((s, p) => s + p.v, 0) / n).toFixed(1)} · max ${fmt(max)}</div>
+    </div>`;
+  }
+
+  function deltaSeries(series, field) {
+    return series.map((r, i) => {
+      const prev = i ? series[i - 1][field] : null;
+      return { t: r.bucket, v: prev == null ? 0 : Math.max(0, r[field] - prev) };
+    });
+  }
+
+  App.showHistory = async function (nodeId, nodeName) {
+    const { close, form } = openModal(
+      `Statistik-Verlauf: ${nodeName}`, '<div class="loading">Lade…</div>', "Schließen"
+    );
+    form.querySelector('button[type="submit"]').style.display = "none";
+    form.onsubmit = (e) => e.preventDefault();
+    $(".modal-body", form).innerHTML = `
+      <div class="row">
+        <label>Zeitraum
+          <select id="hist-minutes">
+            <option value="60" selected>letzte Stunde</option>
+            <option value="360">letzte 6 Stunden</option>
+            <option value="1440">letzte 24 Stunden</option>
+          </select></label>
+        <label>Objekt<select id="hist-item"></select></label>
+      </div>
+      <div id="hist-charts"><div class="loading">Lade…</div></div>
+      <p class="muted">Auflösung: 1 Punkt pro Minute. Kumulative Zähler (5xx, Traffic)
+        werden als Änderung pro Minute dargestellt. Die Aufzeichnung beginnt mit der
+        nächsten Stichprobe (Standard: alle 30&nbsp;Sekunden, Aufbewahrung 48&nbsp;Stunden).</p>`;
+    const itemKey = (r) =>
+      r.item_type === "frontend" ? `frontend:${r.pxname}` : `server:${r.pxname}/${r.svname}`;
+    const itemColor = (key) => (key.startsWith("frontend:") ? "var(--accent)" : "var(--ok)");
+    let cached = [];
+    const render = () => {
+      const key = $("#hist-item", form).value;
+      const series = cached.filter((r) => itemKey(r) === key);
+      const binD = deltaSeries(series, "bin");
+      const boutD = deltaSeries(series, "bout");
+      $("#hist-charts", form).innerHTML =
+        historyChart(series.map((r) => ({ t: r.bucket, v: r.rate })), "Anfragen/Sessions pro Sekunde", itemColor(key)) +
+        historyChart(series.map((r) => ({ t: r.bucket, v: r.scur })), "Aktive Sessions (scur)", itemColor(key)) +
+        historyChart(deltaSeries(series, "hrsp_5xx"), "5xx-Antworten pro Minute", "var(--err)") +
+        historyChart(
+          boutD.map((p, i) => ({ t: p.t, v: (p.v + binD[i].v) / 1048576 })),
+          "Traffic MB/min (in + out)", itemColor(key)
+        );
+    };
+    const load = async () => {
+      try {
+        const res = await api(
+          `/api/stats/nodes/${nodeId}/history?minutes=${$("#hist-minutes", form).value}`
+        );
+        cached = res.series || [];
+        const keys = [...new Set(cached.map(itemKey))];
+        $("#hist-item", form).innerHTML = keys.length
+          ? keys.map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("")
+          : '<option value="">(noch keine Daten)</option>';
+        if (keys.length) render();
+        else $("#hist-charts", form).innerHTML =
+          '<div class="muted">Noch keine Stichproben gespeichert – der Verlauf füllt sich automatisch.</div>';
+      } catch (e) {
+        $("#hist-charts", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
+      }
+    };
+    $("#hist-minutes", form).onchange = load;
+    $("#hist-item", form).onchange = render;
+    await load();
   };
 
   // ---------------- Versionen ----------------

@@ -180,6 +180,21 @@ CREATE TABLE IF NOT EXISTS keepalived_nodes (
     priority INTEGER DEFAULT 100,
     peer_ip TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS stats_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT DEFAULT (datetime('now')),
+    node_id INTEGER NOT NULL,
+    item_type TEXT NOT NULL DEFAULT '',
+    pxname TEXT NOT NULL DEFAULT '',
+    svname TEXT NOT NULL DEFAULT '',
+    status TEXT DEFAULT '',
+    scur INTEGER DEFAULT 0,
+    rate INTEGER DEFAULT 0,
+    hrsp_5xx INTEGER DEFAULT 0,
+    bin INTEGER DEFAULT 0,
+    bout INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_stats_samples_node_ts ON stats_samples(node_id, ts);
 """
 
 

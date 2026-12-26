@@ -163,17 +163,26 @@ def _verify_online(node, attempts=5, delay=2):
     return None
 
 
-def _ensure_online_after_reload(node, log, rollback):
+def _ensure_online_after_reload(node, log, rollback, was_online):
     """Verifiziert den Runtime-Socket nach dem Reload.
 
-    Antwortet der Node nicht, wird die vorherige Config automatisch
-    wiederhergestellt (Auto-Rollback). Rückgabe: None oder Fehlermeldung.
+    War der Node vor dem Deploy per Runtime-Socket erreichbar und antwortet er
+    nach dem Reload nicht mehr, wird die vorherige Config automatisch
+    wiederhergestellt (Auto-Rollback). War er auch vorher nicht erreichbar,
+    kann der Reload selbst nicht die Ursache sein – dann wird wie bisher nur
+    protokolliert. Rückgabe: None oder Fehlermeldung.
     """
     info = _verify_online(node)
-    if info:
+    if info is not None:
         log.append(
             f"Node online – HAProxy {info.get('Version', '?')}, "
             f"Uptime {info.get('Uptime', '?')}"
+        )
+        return None
+    if not was_online:
+        log.append(
+            "Runtime-Check fehlgeschlagen (Socket war vor dem Deploy"
+            " ebenfalls nicht erreichbar – kein Rollback)"
         )
         return None
     log.append("Node nach dem Reload nicht erreichbar – automatischer Rollback")
@@ -229,6 +238,15 @@ def deploy_node(cluster, node, validate_only=False, content=None,
         path = v.clean_path(node["config_path"], "config_path")
         v.clean_path(node["cert_dir"], "cert_dir")
         v.clean_name(node["name"], "Node-Name")
+        # Preflight: War der Node vor dem Deploy per Runtime-Socket erreichbar?
+        # (Entscheidet nach dem Reload zwischen Auto-Rollback und reinem Log.)
+        was_online = not validate_only and _verify_online(node, attempts=1) is not None
+        if not validate_only:
+            log.append(
+                "Preflight: Node per Runtime-Socket erreichbar"
+                if was_online else
+                "Preflight: Runtime-Socket nicht erreichbar"
+            )
 
         if content is not None:
             cfg = content
@@ -267,7 +285,7 @@ def deploy_node(cluster, node, validate_only=False, content=None,
                 _rollback_local(path, node, log)
                 return fail("Reload fehlgeschlagen: " + msg)
             error = _ensure_online_after_reload(
-                node, log, lambda: _rollback_local(path, node, log)
+                node, log, lambda: _rollback_local(path, node, log), was_online
             )
             if error:
                 return fail(error)
@@ -304,7 +322,7 @@ def deploy_node(cluster, node, validate_only=False, content=None,
                 _rollback_remote(node, path, log)
                 return fail("Reload fehlgeschlagen: " + msg)
             error = _ensure_online_after_reload(
-                node, log, lambda: _rollback_remote(node, path, log)
+                node, log, lambda: _rollback_remote(node, path, log), was_online
             )
             if error:
                 return fail(error)

@@ -24,6 +24,7 @@ from .routers import (
 )
 from .services import alerting
 from .services import certs as certsvc
+from .services import history as historysvc
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -62,6 +63,7 @@ async def startup():
     auth.seed_admin()
     asyncio.create_task(certsvc.renewal_loop())
     asyncio.create_task(alerting.alert_loop())
+    asyncio.create_task(historysvc.sampling_loop())
 
 
 @app.get("/", include_in_schema=False)
