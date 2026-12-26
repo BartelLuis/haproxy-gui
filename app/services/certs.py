@@ -56,7 +56,7 @@ def _migrate_legacy_lego_dir():
         try:
             proc = subprocess.run(
                 ["lego", "migrate", "--path", ACME_DIR],
-                capture_output=True, text=True, timeout=60,
+                input="y\n", capture_output=True, text=True, timeout=60,
             )
         except Exception as exc:
             raise RuntimeError(
@@ -65,7 +65,7 @@ def _migrate_legacy_lego_dir():
         if proc.returncode != 0:
             raise RuntimeError(
                 "lego migrate fehlgeschlagen: "
-                + (proc.stderr or proc.stdout or "unbekannter Fehler")[:300]
+                + (proc.stderr or proc.stdout or "unbekannter Fehler")[-300:]
             )
     _lego_migrated = True
 
