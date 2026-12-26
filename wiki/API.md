@@ -100,6 +100,7 @@ Die autoritativen DNS-Prüfungen und die Validierung durch Let's Encrypt bleiben
 |---------|------|--------------|
 | GET | `/api/overview` | Cluster + Node-Status |
 | GET | `/api/stats/nodes/{id}/stat` | HAProxy-Statistiken (`show stat`-Felder; `type` numerisch, zusätzlich `type_name`: frontend/backend/server/listener) |
+| GET | `/api/stats/nodes/{id}/history?minutes=N` | Statistik-Historie als 1-Minuten-Buckets (5–1440 Min.); `rate`, `scur`, kumulative `hrsp_5xx`/`bin`/`bout` |
 | POST | `/api/stats/nodes/{id}/server-state` | Server ready/drain/maint (502 mit HAProxy-Meldung bei Fehler) |
 | GET | `/api/stats/nodes/{id}/tables` | Stick-Tables |
 | GET/POST | `/api/stats/nodes/{id}/maps…` | Maps lesen/bearbeiten |
@@ -115,6 +116,7 @@ Die autoritativen DNS-Prüfungen und die Validierung durch Let's Encrypt bleiben
 | GET | `/api/versions/{id}/diff?other=N` | Diff |
 | POST | `/api/versions/{id}/rollback` | Rollback |
 | GET | `/api/tools/compare?…` | Config zweier Nodes vergleichen |
+| POST | `/api/clusters/{id}/deploy-diff` | Diff zwischen aktiver Node-Config und neu generierter Config (`{node_ids: []}` optional); `changed` pro Node |
 
 ## Benutzer, MFA, LDAP, Alerts (admin)
 
@@ -126,8 +128,9 @@ Die autoritativen DNS-Prüfungen und die Validierung durch Let's Encrypt bleiben
 | POST | `/api/users/me/mfa/setup` | MFA-Setup starten (QR + Secret) |
 | POST | `/api/users/me/mfa/confirm` | MFA aktivieren `{code}` |
 | POST | `/api/users/me/mfa/disable` | MFA deaktivieren `{code}` |
+| POST | `/api/auth/me/password` | Eigenes Passwort ändern `{old_password, new_password}` (meldet alle anderen Sitzungen ab) |
 | GET/PUT | `/api/ldap/settings` | LDAP/AD konfigurieren |
-| GET/PUT | `/api/alerts/settings` | Alerts (Webhook/SMTP) |
+| GET/PUT | `/api/alerts/settings` | Alerts (Webhook-Typ generic/slack/telegram + Kanal, SMTP; Server-Down-Meldungen) |
 
 ## Beispiel: Deploy per CI
 
