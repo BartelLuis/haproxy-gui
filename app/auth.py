@@ -139,13 +139,27 @@ def seed_admin():
 def check_credentials(username, password):
     row = db.one("SELECT * FROM users WHERE username = ?", (username,))
     if row and verify_password(password, row["password_hash"]):
-        return {"id": row["id"], "username": row["username"], "role": row["role"]}
+        return {
+            "id": row["id"], "username": row["username"], "role": row["role"],
+            # Version Snapshot zum Zeitpunkt der Passwortprüfung: ein nebenläufiger
+            # Passwortwechsel inkrementiert danach die Version, damit das hier
+            # erzeugte Token beim Versionsvergleich abgewiesen wird (TOCTOU-Schutz).
+            "token_version": int(row["token_version"]),
+        }
     return None
 
 
-def create_token(user):
+def create_token(user, version=None):
+    if version is None:
+        if user.get("token_version") is not None:
+            version = int(user["token_version"])
+        elif user.get("id", 0) > 0:
+            row = db.one("SELECT token_version FROM users WHERE id = ?", (user["id"],))
+            version = int(row["token_version"]) if row else 0
+        else:
+            version = 0
     exp = int(time.time()) + TOKEN_TTL
-    payload = f"{user['id']}:{user['username']}:{user['role']}:{exp}"
+    payload = f"{user['id']}:{user['username']}:{user['role']}:{exp}:{version}"
     sig = hmac.new(_get_secret(), payload.encode(), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode()
 
@@ -156,17 +170,30 @@ def verify_token(token):
         raw = base64.b64decode(
             normalized.encode(), altchars=b"-_", validate=True
         ).decode()
-        uid, username, role, exp, sig = raw.rsplit(":", 4)
+        parts = raw.rsplit(":", 5)
+        if len(parts) == 5:
+            # Altbestand ohne Versions-Feld -> gilt als Version 0
+            uid, username, role, exp, sig = parts
+            signed = f"{uid}:{username}:{role}:{exp}"
+            version = 0
+        elif len(parts) == 6:
+            uid, username, role, exp, version_raw, sig = parts
+            int(version_raw)  # validiert
+            signed = f"{uid}:{username}:{role}:{exp}:{version_raw}"
+            version = int(version_raw)
+        else:
+            return None
         if time.time() > int(exp):
             return None
         expected = hmac.new(
-            _get_secret(),
-            f"{uid}:{username}:{role}:{exp}".encode(),
-            hashlib.sha256,
+            _get_secret(), signed.encode(), hashlib.sha256,
         ).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
-        return {"id": int(uid), "username": username, "role": role}
+        return {
+            "id": int(uid), "username": username, "role": role,
+            "token_version": version,
+        }
     except (ValueError, UnicodeDecodeError, binascii.Error):
         return None
 
@@ -182,7 +209,8 @@ def _api_token_user(token):
     return {"id": 0, "username": f"api:{row['name']}", "role": row["role"]}
 
 
-def require_auth(request: Request):
+def _authenticate(request: Request):
+    """Token/Cookie prüfen und Rolle aus der DB laden. Ohne Viewer-Schreibschutz."""
     user = None
     token = request.cookies.get("hg_token", "")
     if token:
@@ -198,17 +226,33 @@ def require_auth(request: Request):
     if not user:
         raise HTTPException(status_code=401, detail="Nicht authentifiziert")
     if user["id"] > 0:
-        # Rolle und Existenz des Benutzers aus der DB nachschlagen:
-        # heruntergestufte oder gelöschte Konten verlieren sofort ihre Rechte.
-        row = db.one("SELECT role FROM users WHERE id = ?", (user["id"],))
+        # Rolle, Existenz und Session-Version aus der DB nachschlagen:
+        # heruntergestufte/gelöschte Konten und Sitzungen aus der Zeit vor
+        # einem Passwortwechsel verlieren sofort ihre Gültigkeit.
+        row = db.one(
+            "SELECT role, token_version FROM users WHERE id = ?", (user["id"],)
+        )
         if not row:
+            raise HTTPException(status_code=401, detail="Sitzung ist ungültig")
+        if int(row["token_version"]) != int(user.get("token_version", 0)):
             raise HTTPException(status_code=401, detail="Sitzung ist ungültig")
         user["role"] = row["role"]
     if user["role"] not in ROLE_LEVEL:
         raise HTTPException(status_code=403, detail="Unbekannte Rolle")
+    return user
+
+
+def require_auth(request: Request):
+    user = _authenticate(request)
     if user["role"] == "viewer" and request.method not in ("GET", "HEAD", "OPTIONS"):
         raise HTTPException(status_code=403, detail="Viewer haben nur Lesezugriff")
     return user
+
+
+def require_self(request: Request):
+    """Authentifizierung ohne Viewer-Schreibschutz – nur für Self-Service-Endpunkte
+    (Passwortwechsel, MFA), die ausschließlich das eigene Konto betreffen."""
+    return _authenticate(request)
 
 
 def require_role(min_role):

@@ -308,6 +308,7 @@
                     : `<span class="error-text">${esc(n.error || "offline")}</span>`
                 }
                 <button class="btn sm" onclick="App.showMetrics(${n.id}, '${js(n.name)}')">Metriken</button>
+                <button class="btn sm" onclick="App.showHistory(${n.id}, '${js(n.name)}')">Verlauf</button>
               </div>`
               )
               .join("")}
@@ -1415,6 +1416,7 @@
         </div>
         <div class="btn-row">
           <button class="btn" id="btn-preview">Konfiguration anzeigen</button>
+          <button class="btn" id="btn-diff">Diff zu Nodes (Pre-Deploy)</button>
           <button class="btn" id="btn-validate">Nur validieren</button>
           <button class="btn primary" id="btn-deploy">Validieren + Deployen + Reload</button>
         </div>
@@ -1430,6 +1432,31 @@
         out.textContent = await api(`/api/clusters/${cid()}/config`);
       } catch (e) {
         out.textContent = "Fehler: " + e.message;
+      }
+    };
+    $("#btn-diff").onclick = async () => {
+      const box = $("#deploy-results");
+      box.innerHTML = '<div class="loading">Vergleiche Live-Configs der Nodes…</div>';
+      try {
+        const res = await api(`/api/clusters/${cid()}/deploy-diff`, "POST", {});
+        box.innerHTML = res.results
+          .map(
+            (r) => `
+          <div class="deploy-node">
+            <b>${esc(r.node)}</b> ${
+              r.error
+                ? `<span class="badge err">FEHLER</span>
+                   <div class="error-text">${esc(r.error)}</div>`
+                : r.changed
+                  ? '<span class="badge warn">ÄNDERUNGEN</span>'
+                  : '<span class="badge ok">AKTUELL</span>'
+            }
+            <pre class="code-view">${diffHtml(r.diff)}</pre>
+          </div>`
+          )
+          .join("");
+      } catch (e) {
+        box.innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
       }
     };
     const runDeploy = async (validateOnly) => {
@@ -1481,6 +1508,119 @@
     } catch (e) {
       $(".modal-body", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
     }
+  };
+
+  // ---------------- Statistik-Verlauf ----------------
+  function historyChart(points, label, color) {
+    if (!points.length)
+      return `<div class="chart"><div class="muted">Keine Daten für ${esc(label)}.</div></div>`;
+    const w = 600, h = 150, padL = 34, padR = 8, padT = 10, padB = 18;
+    const max = Math.max(...points.map((p) => p.v), 1);
+    const n = points.length;
+    const x = (i) =>
+      n === 1 ? (w - padL - padR) / 2 + padL : padL + (i * (w - padL - padR)) / (n - 1);
+    const y = (v) => padT + (1 - v / max) * (h - padT - padB);
+    const path = points
+      .map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`)
+      .join("");
+    const area = `${path}L${x(n - 1).toFixed(1)},${y(0).toFixed(1)}L${x(0).toFixed(1)},${y(0).toFixed(1)}Z`;
+    const fmt = (v) =>
+      v >= 1e9 ? (v / 1e9).toFixed(1) + "G"
+        : v >= 1e6 ? (v / 1e6).toFixed(1) + "M"
+        : v >= 1e4 ? (v / 1e3).toFixed(0) + "k"
+        : String(Math.round(v));
+    return `<div class="chart">
+      <svg viewBox="0 0 ${w} ${h}">
+        <line x1="${padL}" y1="${y(max).toFixed(1)}" x2="${w - padR}" y2="${y(max).toFixed(1)}" class="chart-grid"></line>
+        <text x="2" y="${(y(max) + 4).toFixed(1)}" class="chart-tick">${fmt(max)}</text>
+        <text x="2" y="${(y(0) + 4).toFixed(1)}" class="chart-tick">0</text>
+        <text x="${padL}" y="${h - 4}" class="chart-tick">${esc(points[0].t)}</text>
+        <text x="${w - padR}" y="${h - 4}" class="chart-tick" text-anchor="end">${esc(points[n - 1].t)}</text>
+        <path class="chart-area" d="${area}"></path>
+        <path class="chart-line" ${color ? `style="stroke:${color}"` : ""} d="${path}"></path>
+      </svg>
+      <div class="chart-caption">${esc(label)} · Ø ${(points.reduce((s, p) => s + p.v, 0) / n).toFixed(1)} · max ${fmt(max)}</div>
+    </div>`;
+  }
+
+  App.showHistory = async function (nodeId, nodeName) {
+    const { close, form } = openModal(
+      `Statistik-Verlauf: ${nodeName}`, '<div class="loading">Lade…</div>', "Schließen"
+    );
+    form.querySelector('button[type="submit"]').style.display = "none";
+    form.onsubmit = (e) => e.preventDefault();
+    $(".modal-body", form).innerHTML = `
+      <div class="row">
+        <label>Zeitraum
+          <select id="hist-minutes">
+            <option value="60" selected>letzte Stunde</option>
+            <option value="360">letzte 6 Stunden</option>
+            <option value="1440">letzte 24 Stunden</option>
+          </select></label>
+        <label>Objekt<select id="hist-item"></select></label>
+      </div>
+      <div id="hist-charts"><div class="loading">Lade…</div></div>
+      <p class="muted">Auflösung: 1 Punkt pro Minute. 5xx und Traffic sind bereits
+        als reset-sichere Zuwächse pro Minute aufbereitet; Sample-Lücken werden
+        gleichmäßig verteilt, statt falsche Spitzen zu erzeugen.</p>`;
+    const itemValue = (r) =>
+      `${r.item_type}|${r.pxname}|${r.svname || ""}`;
+    const itemLabel = (r) =>
+      r.item_type === "frontend" ? r.pxname : `${r.pxname}/${r.svname}`;
+    const itemColor = (value) =>
+      value.startsWith("frontend|") ? "var(--accent)" : "var(--ok)";
+    let selectedItem = "";
+    const loadItems = async () => {
+      const res = await api(`/api/stats/nodes/${nodeId}/history?minutes=1440`);
+      if (!res.ok) throw new Error("Verlauf nicht verfügbar");
+      const items = res.items || [];
+      $("#hist-item", form).innerHTML = items.length
+        ? items.map((r) =>
+            `<option value="${esc(itemValue(r))}" ${itemValue(r) === selectedItem ? "selected" : ""}>${esc(itemLabel(r))}</option>`
+          ).join("")
+        : '<option value="">(noch keine Daten)</option>';
+      if (!items.length) {
+        $("#hist-charts", form).innerHTML =
+          '<div class="muted">Noch keine Stichproben gespeichert – der Verlauf füllt sich automatisch.</div>';
+        return false;
+      }
+      if (!selectedItem) selectedItem = itemValue(items[0]);
+      return true;
+    };
+    const loadSeries = async () => {
+      const [item_type, pxname, svname] = selectedItem.split("|");
+      const res = await api(
+        `/api/stats/nodes/${nodeId}/history?minutes=${$("#hist-minutes", form).value}` +
+          `&item_type=${encodeURIComponent(item_type)}&pxname=${encodeURIComponent(pxname)}` +
+          `&svname=${encodeURIComponent(svname)}`
+      );
+      if (!res.ok) throw new Error("Verlauf nicht verfügbar");
+      const series = res.series || [];
+      const color = itemColor(selectedItem);
+      $("#hist-charts", form).innerHTML =
+        historyChart(series.map((r) => ({ t: r.ts, v: r.rate })), "Anfragen/Sessions pro Sekunde", color) +
+        historyChart(series.map((r) => ({ t: r.ts, v: r.scur })), "Aktive Sessions (scur, Durchschnitt)", color) +
+        historyChart(series.map((r) => ({ t: r.ts, v: r.hrsp_5xx })), "5xx-Antworten pro Minute", "var(--err)") +
+        historyChart(
+          series.map((r) => ({ t: r.ts, v: (r.traffic || 0) / 1048576 })),
+          "Traffic MB/min (in + out)", color
+        );
+    };
+    const refresh = async () => {
+      try {
+        if (await loadItems()) await loadSeries();
+      } catch (e) {
+        $("#hist-charts", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
+      }
+    };
+    $("#hist-minutes", form).onchange = refresh;
+    $("#hist-item", form).onchange = () => {
+      selectedItem = $("#hist-item", form).value;
+      loadSeries().catch((e) => {
+        $("#hist-charts", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
+      });
+    };
+    await refresh();
   };
 
   // ---------------- Versionen ----------------
@@ -1892,8 +2032,22 @@
       <h2>Alerts &amp; Benachrichtigungen</h2>
       <form id="alert-form" class="card">
         <label class="check"><input type="checkbox" name="enabled" ${st.enabled ? "checked" : ""}> Alerts aktiviert</label>
-        <h4>Webhook (Slack / Discord / Mattermost-kompatibel)</h4>
-        <label>Webhook-URL<input name="webhook_url" value="${esc(st.webhook_url)}" placeholder="https://hooks.slack.com/…"></label>
+        <h4>Webhook</h4>
+        <div class="row">
+          <label>Typ
+            <select name="webhook_type">
+              <option value="generic" ${!st.webhook_type || st.webhook_type === "generic" ? "selected" : ""}>Generisch (Discord/Mattermost)</option>
+              <option value="slack" ${st.webhook_type === "slack" ? "selected" : ""}>Slack</option>
+              <option value="telegram" ${st.webhook_type === "telegram" ? "selected" : ""}>Telegram</option>
+            </select></label>
+          <label>Kanal / Chat-ID (optional, Telegram: erforderlich)
+            <input name="webhook_channel" value="${esc(st.webhook_channel || "")}" placeholder="#alerts oder Telegram-Chat-ID"></label>
+        </div>
+        <label>Webhook-URL
+          <input name="webhook_url" value="${esc(st.webhook_url)}"
+            placeholder="https://hooks.slack.com/services/… bzw. https://api.telegram.org/bot<TOKEN>/sendMessage"></label>
+        <p class="muted">Telegram: URL mit Bot-Token und Chat-ID angeben (z. B. <code>@meinkanal</code> oder numerische ID).
+          Slack: Optionaler Kanal-Override, sonst der im Webhook konfigurierte Kanal.</p>
         <h4>E-Mail (SMTP)</h4>
         <div class="row">
           <label>SMTP-Host<input name="smtp_host" value="${esc(st.smtp_host)}"></label>
@@ -1909,6 +2063,7 @@
         </div>
         <h4>Ereignisse</h4>
         <label class="check"><input type="checkbox" name="alert_node_down" ${st.alert_node_down ? "checked" : ""}> Node offline/online</label>
+        <label class="check"><input type="checkbox" name="alert_server_down" ${st.alert_server_down ? "checked" : ""}> Backend-Server DOWN/UP</label>
         <label class="check"><input type="checkbox" name="alert_cert_expiry" ${st.alert_cert_expiry ? "checked" : ""}> Zertifikat läuft ab (&lt; 14 Tage)</label>
         <label class="check"><input type="checkbox" name="alert_deploy_fail" ${st.alert_deploy_fail ? "checked" : ""}> Deploy fehlgeschlagen</label>
         <div class="btn-row">
@@ -1921,7 +2076,7 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const body = Object.fromEntries(fd.entries());
-      ["enabled", "alert_node_down", "alert_cert_expiry", "alert_deploy_fail"].forEach(
+      ["enabled", "alert_node_down", "alert_server_down", "alert_cert_expiry", "alert_deploy_fail"].forEach(
         (k) => (body[k] = fd.get(k) === "on")
       );
       body.smtp_port = parseInt(body.smtp_port, 10) || 587;
@@ -2154,11 +2309,28 @@
     } catch (e) {
       mfa = { enabled: false };
     }
+    const local = !!(state.user && state.user.local);
     const { close, form } = openModal(
       "Mein Konto",
       `
       <p><b>${esc(state.user ? state.user.username : "")}</b>
          <span class="muted">(${esc(state.user ? state.user.role : "")})</span></p>
+      ${local ? `
+      <h4>Passwort ändern</h4>
+      <div id="pw-area">
+        <div class="row">
+          <label>Aktuelles Passwort
+            <input id="pw-old" type="password" autocomplete="current-password"></label>
+        </div>
+        <div class="row">
+          <label>Neues Passwort (min. 8 Zeichen)
+            <input id="pw-new" type="password" autocomplete="new-password"></label>
+          <label>Neues Passwort (wiederholen)
+            <input id="pw-new2" type="password" autocomplete="new-password"></label>
+        </div>
+        <div class="btn-row"><button type="button" class="btn primary" id="pw-save">Passwort ändern</button></div>
+        <p class="muted">Nach dem Ändern werden alle anderen Sitzungen abgemeldet.</p>
+      </div>` : '<p class="muted">Passwort-Verwaltung über LDAP/Active Directory.</p>'}
       <h4>Zwei-Faktor-Authentifizierung (TOTP)</h4>
       <div id="mfa-area">
         <p>Status: ${mfa.enabled ? '<span class="badge ok">Aktiviert</span>' : '<span class="badge muted">Deaktiviert</span>'}</p>
@@ -2175,6 +2347,31 @@
     );
     form.querySelector('button[type="submit"]').style.display = "none";
     form.onsubmit = (e) => e.preventDefault();
+
+    const pwBtn = $("#pw-save", form);
+    if (pwBtn) {
+      pwBtn.onclick = async () => {
+        const newPassword = $("#pw-new", form).value;
+        if (newPassword !== $("#pw-new2", form).value) {
+          toast("Die neuen Passwörter stimmen nicht überein", "err");
+          return;
+        }
+        pwBtn.disabled = true;
+        try {
+          const res = await api("/api/auth/me/password", "POST", {
+            old_password: $("#pw-old", form).value,
+            new_password: newPassword,
+          });
+          if (res.token) localStorage.setItem("hg_token", res.token);
+          toast("Passwort geändert");
+          close();
+        } catch (e) {
+          toast(e.message, "err");
+        } finally {
+          pwBtn.disabled = false;
+        }
+      };
+    }
 
     const setupBtn = $("#mfa-setup", form);
     if (setupBtn) {
@@ -2230,8 +2427,7 @@
   // ---------------- Login & Init ----------------
   function applyUser(user) {
     state.user = user;
-    $("#user-info").textContent = user ? `${user.username} (${user.role})` : "";
-    $$("nav a[data-admin]").forEach(
+    $("#user-info").textContent = user ? `${user.username} (${user.role})` : "";    $$("nav a[data-admin]").forEach(
       (a) => (a.style.display = user && user.role === "admin" ? "" : "none")
     );
   }
@@ -2258,7 +2454,7 @@
           return;
         }
         localStorage.setItem("hg_token", res.token);
-        applyUser({ username: res.username, role: res.role });
+        applyUser({ username: res.username, role: res.role, local: res.local });
         showApp();
         router();
       } catch (err) {

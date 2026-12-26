@@ -735,3 +735,54 @@ def test_downgraded_user_token_loses_privileges_immediately(server):
     )
     # Der noch gültige Token des herabgestuften Users darf keine Admin-Rechte mehr haben
     assert requests.get(server + "/api/users", headers=_h(temp_token)).status_code == 403
+
+
+def test_self_service_password_change(server):
+    token = _login(server)
+    requests.post(
+        server + "/api/users",
+        json={"username": "pwuser", "password": "pw12345", "role": "viewer"},
+        headers=_h(token),
+    )
+    user_token = _login(server, "pwuser", "pw12345")
+    me = requests.get(server + "/api/auth/me", headers=_h(user_token)).json()
+    assert me == {"username": "pwuser", "role": "viewer", "local": True}
+
+    # Falsches aktuelles Passwort wird abgelehnt
+    res = requests.post(
+        server + "/api/auth/me/password",
+        json={"old_password": "falsch", "new_password": "neues-passwort-42"},
+        headers=_h(user_token),
+    )
+    assert res.status_code == 400
+    assert "falsch" in res.json()["detail"].lower()
+
+    # Zu kurzes neues Passwort wird abgelehnt
+    res = requests.post(
+        server + "/api/auth/me/password",
+        json={"old_password": "pw12345", "new_password": "kurz"},
+        headers=_h(user_token),
+    )
+    assert res.status_code == 400
+
+    # Erfolgreicher Wechsel liefert ein frisches Token
+    res = requests.post(
+        server + "/api/auth/me/password",
+        json={"old_password": "pw12345", "new_password": "neues-passwort-42"},
+        headers=_h(user_token),
+    )
+    assert res.status_code == 200
+    fresh_token = res.json()["token"]
+
+    # Alte Sitzung ist ungültig, neue funktioniert
+    assert requests.get(server + "/api/clusters", headers=_h(user_token)).status_code == 401
+    assert requests.get(server + "/api/clusters", headers=_h(fresh_token)).status_code == 200
+
+    # Login nur noch mit dem neuen Passwort möglich
+    res = requests.post(
+        server + "/api/auth/login",
+        json={"username": "pwuser", "password": "pw12345"},
+    )
+    assert res.status_code == 401
+    new_token = _login(server, "pwuser", "neues-passwort-42")
+    assert requests.get(server + "/api/clusters", headers=_h(new_token)).status_code == 200

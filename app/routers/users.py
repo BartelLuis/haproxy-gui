@@ -64,7 +64,8 @@ def update_user(uid: int, body: UserIn, user=Depends(auth.require_role("admin"))
     )
     if body.password:
         dbmod.execute(
-            "UPDATE users SET password_hash = ? WHERE id = ?",
+            "UPDATE users SET password_hash = ?, token_version = token_version + 1"
+            " WHERE id = ?",
             (auth.hash_password(body.password), uid),
         )
     audit(user["username"], "user.update", body.username)
@@ -133,14 +134,18 @@ class TotpConfirmIn(BaseModel):
 
 
 @mfa_router.get("/users/me/mfa")
-def mfa_status(user=Depends(auth.require_auth)):
+def mfa_status(user=Depends(auth.require_self)):
     return {"enabled": totpsvc.is_enabled(user["id"])}
 
 
 @mfa_router.post("/users/me/mfa/setup")
-def mfa_setup(user=Depends(auth.require_auth)):
+def mfa_setup(user=Depends(auth.require_self)):
     if user["id"] <= 0:
         raise HTTPException(400, "MFA nur für lokale Benutzer")
+    # start_setup würde ein bereits aktiviertes MFA sofort deaktivieren –
+    # deshalb vorher per Code über die Disable-Route abschalten.
+    if totpsvc.is_enabled(user["id"]):
+        raise HTTPException(400, "MFA ist bereits aktiviert – zuerst per Code deaktivieren")
     secret = totpsvc.start_setup(user["id"])
     uri = totpsvc.provisioning_uri(user["username"], secret)
     return {
@@ -151,7 +156,7 @@ def mfa_setup(user=Depends(auth.require_auth)):
 
 
 @mfa_router.post("/users/me/mfa/confirm")
-def mfa_confirm(body: TotpConfirmIn, user=Depends(auth.require_auth)):
+def mfa_confirm(body: TotpConfirmIn, user=Depends(auth.require_self)):
     ok, msg = totpsvc.confirm_setup(user["id"], body.code)
     if ok:
         audit(user["username"], "mfa.enable", "")
@@ -159,7 +164,7 @@ def mfa_confirm(body: TotpConfirmIn, user=Depends(auth.require_auth)):
 
 
 @mfa_router.post("/users/me/mfa/disable")
-def mfa_disable(body: TotpConfirmIn, user=Depends(auth.require_auth)):
+def mfa_disable(body: TotpConfirmIn, user=Depends(auth.require_self)):
     # Zum Deaktivieren muss der aktuelle Code bestätigt werden
     if totpsvc.is_enabled(user["id"]) and not totpsvc.verify(user["id"], body.code):
         raise HTTPException(400, "Aktueller MFA-Code erforderlich")

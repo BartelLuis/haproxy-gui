@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     role TEXT DEFAULT 'viewer',
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -148,6 +149,8 @@ CREATE TABLE IF NOT EXISTS alert_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     enabled INTEGER DEFAULT 0,
     webhook_url TEXT DEFAULT '',
+    webhook_type TEXT DEFAULT 'generic',
+    webhook_channel TEXT DEFAULT '',
     smtp_host TEXT DEFAULT '',
     smtp_port INTEGER DEFAULT 587,
     smtp_user TEXT DEFAULT '',
@@ -155,6 +158,7 @@ CREATE TABLE IF NOT EXISTS alert_settings (
     smtp_from TEXT DEFAULT '',
     smtp_to TEXT DEFAULT '',
     alert_node_down INTEGER DEFAULT 1,
+    alert_server_down INTEGER DEFAULT 1,
     alert_cert_expiry INTEGER DEFAULT 1,
     alert_deploy_fail INTEGER DEFAULT 1
 );
@@ -176,6 +180,22 @@ CREATE TABLE IF NOT EXISTS keepalived_nodes (
     priority INTEGER DEFAULT 100,
     peer_ip TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS stats_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT DEFAULT (datetime('now')),
+    node_id INTEGER NOT NULL,
+    item_type TEXT NOT NULL DEFAULT '',
+    pxname TEXT NOT NULL DEFAULT '',
+    svname TEXT NOT NULL DEFAULT '',
+    status TEXT DEFAULT '',
+    scur INTEGER DEFAULT 0,
+    rate INTEGER DEFAULT 0,
+    hrsp_5xx INTEGER DEFAULT 0,
+    bin INTEGER DEFAULT 0,
+    bout INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_stats_samples_node_ts ON stats_samples(node_id, ts);
+CREATE INDEX IF NOT EXISTS idx_stats_samples_ts ON stats_samples(ts);
 """
 
 
@@ -253,6 +273,28 @@ def init_db():
     }
     if "ssl_verify" not in server_columns:
         db.execute("ALTER TABLE servers ADD COLUMN ssl_verify INTEGER DEFAULT 0")
+    user_columns = {
+        row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "token_version" not in user_columns:
+        db.execute(
+            "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+        )
+    alert_settings_columns = {
+        row["name"] for row in db.execute("PRAGMA table_info(alert_settings)").fetchall()
+    }
+    if "alert_server_down" not in alert_settings_columns:
+        db.execute(
+            "ALTER TABLE alert_settings ADD COLUMN alert_server_down INTEGER DEFAULT 1"
+        )
+    if "webhook_type" not in alert_settings_columns:
+        db.execute(
+            "ALTER TABLE alert_settings ADD COLUMN webhook_type TEXT DEFAULT 'generic'"
+        )
+    if "webhook_channel" not in alert_settings_columns:
+        db.execute(
+            "ALTER TABLE alert_settings ADD COLUMN webhook_channel TEXT DEFAULT ''"
+        )
     keepalived_columns = {
         row["name"] for row in db.execute("PRAGMA table_info(keepalived)").fetchall()
     }

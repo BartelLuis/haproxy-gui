@@ -32,6 +32,10 @@ Web-Oberfläche zur Verwaltung von **HAProxy** mit **Multi-Cluster-Support** und
   `haproxy.cfg` generiert
 - **Sicheres Deploy:** Upload → `haproxy -c` Validierung auf dem Node → Backup der alten
   Config → Aktivierung → Reload (systemd / `haproxy -sf` / Docker / SIGUSR2)
+  - **Pre-Deploy-Diff:** Vergleich der aktiven Node-Config mit der neu generierten
+    Konfiguration vor dem Rollout
+  - **Automatischer Rollback:** Antwortet der Node nach dem Reload nicht mehr, obwohl
+    er vorher erreichbar war, wird die vorherige Config automatisch wiederhergestellt
 - **Let's Encrypt via DNS-Validierung** über [lego](https://go-acme.github.io/lego/)
   (u. a. Cloudflare, Route53, DigitalOcean, **Hetzner Cloud**, Azure, DuckDNS, deSEC, IONOS,
   netcup, OVH, **Technitium DNS**, **manuelles DNS**)
@@ -52,8 +56,12 @@ Web-Oberfläche zur Verwaltung von **HAProxy** mit **Multi-Cluster-Support** und
   Backends nutzbar und können ohne Verlust ihrer Zuordnungen ersetzt werden.
 - **Live-Monitoring** über die HAProxy Runtime-API: Status aller Proxys/Server,
   Server zur Laufzeit aktivieren / drainen / in Wartung nehmen
+- **Statistik-Historie:** Stichproben der Runtime-Statistik (Standard: alle 30 s,
+  Aufbewahrung 48 h) mit Verlaufs-Charts pro Frontend und Server – Anfragerate,
+  Sessions, 5xx-Antworten und Traffic pro Minute
 - **Auth & Benutzerverwaltung:** mehrere Benutzer mit Rollen
   (`admin` / `operator` / `viewer`), PBKDF2-Passwort-Hashing, **MFA (TOTP)**,
+  **Passwortwechsel im Mein-Konto-Bereich** (meldet alle anderen Sitzungen ab),
   Session-Cookies + Bearer-Token, **API-Tokens** (`hg_…`) für CI/CD-Automatisierung,
   **LDAP / Active Directory Login** mit Gruppen→Rollen-Mapping,
   Login-Rate-Limiting, verschlüsselte Secrets in der DB, SSH-Host-Key-Verifizierung
@@ -62,8 +70,9 @@ Web-Oberfläche zur Verwaltung von **HAProxy** mit **Multi-Cluster-Support** und
   Diff-Ansicht gegen die aktuelle Config, **Rollback** mit einem Klick
 - **Logs-Viewer:** HAProxy-Logs pro Node (lokal aus Logdatei, remote via
   journalctl/syslog), mit Auto-Refresh
-- **Alerts:** Webhook (Slack/Discord/Mattermost) und E-Mail (SMTP) bei
-  Node-Ausfall/Wiederherstellung, ablaufenden Zertifikaten und Deploy-Fehlern
+- **Alerts:** Webhook (generisch, **Slack**, **Telegram**) und E-Mail (SMTP) bei
+  Node-Ausfall/Wiederherstellung, **DOWN/UP einzelner Backend-Server**,
+  ablaufenden Zertifikaten und Deploy-Fehlern
 - **Runtime-Verwaltung:** Stick-Tables anzeigen/leeren, Map-Dateien anzeigen und
   Einträge zur Laufzeit hinzufügen/löschen
 - **Node-Metriken:** CPU, Load, RAM und Disk pro Node (lokal via /proc, remote via SSH)
@@ -166,6 +175,8 @@ Nodes signiert ist; `@system-ca` setzt HAProxy 2.6 oder neuer voraus.
 | `ENABLE_LOCAL_HAPROXY`  | `true`   | Eingebetteten HAProxy (Cluster „Local") starten |
 | `HG_DATA`               | `/data`  | Datenverzeichnis (DB, Zertifikate, Config)      |
 | `SSH_TCP_MAXSEG`        | `1024` unter Linux, sonst `0` | Maximale TCP-Segmentgröße für ausgehende SSH-Verbindungen; `0` deaktiviert die Begrenzung |
+| `STATS_SAMPLE_INTERVAL` | `30`     | Sekunden zwischen Statistik-Stichproben (min. 10) |
+| `STATS_RETENTION_HOURS` | `48`     | Aufbewahrung der Statistik-Historie in Stunden  |
 
 `TRUSTED_PROXIES` ist nur bei einem vorgeschalteten Reverse-Proxy zu setzen.
 Trage ausschließlich dessen tatsächliche Netzbereiche ein, da diese Clients
