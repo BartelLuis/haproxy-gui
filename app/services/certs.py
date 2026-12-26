@@ -16,6 +16,77 @@ from . import validate as v
 ACME_DIR = os.path.join(os.environ.get("HG_DATA", "/data"), "acme")
 DEFAULT_DNS_RESOLVERS = ["9.9.9.9:53", "1.1.1.1:53"]
 
+# ---------------------------------------------------------------------------
+# lego-CLI-Version: v5 hat die Flags zu Kommando-Flags gemacht (lego run
+# --flag ...), 'renew' entfernt und die Verzeichnisstruktur geaendert.
+# ---------------------------------------------------------------------------
+_lego_major = None
+_lego_migrated = False
+
+
+def _lego_v5():
+    """True, wenn die installierte lego-Binaer die v5-CLI verwendet.
+    Das Ergebnis wird pro Prozess einmal ermittelt und gecacht."""
+    global _lego_major
+    if _lego_major is None:
+        _lego_major = 4
+        for probe in (["--version"], ["version"]):
+            try:
+                proc = subprocess.run(
+                    ["lego", *probe], capture_output=True, text=True, timeout=10,
+                )
+                output = f"{proc.stdout} {proc.stderr}"
+            except Exception:
+                continue
+            match = re.search(r"lego version v?(\d+)", output)
+            if match:
+                _lego_major = int(match.group(1))
+                break
+    return _lego_major >= 5
+
+
+def _migrate_legacy_lego_dir():
+    """lego v5 hat die ACME-Verzeichnisstruktur geaendert; v4-Bestaende
+    muessen einmalig per 'lego migrate' ueberfuehrt werden."""
+    global _lego_migrated
+    if _lego_migrated or not _lego_v5():
+        return
+    legacy = glob.glob(os.path.join(ACME_DIR, "accounts", "*", "*", "account.json"))
+    if legacy:
+        try:
+            proc = subprocess.run(
+                ["lego", "migrate", "--path", ACME_DIR],
+                capture_output=True, text=True, timeout=60,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "lego migrate fehlgeschlagen: " + str(exc)[:200]
+            ) from exc
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "lego migrate fehlgeschlagen: "
+                + (proc.stderr or proc.stdout or "unbekannter Fehler")[:300]
+            )
+    _lego_migrated = True
+
+
+def _lego_cmd(base_flags, domains, use_renew):
+    """Baut den lego-Aufruf passend zur installierten Hauptversion.
+
+    v4: lego --flags --domains d run|renew
+    v5: lego run --flags -d d  ('renew' entfaellt, run erneuert selbst)
+    """
+    if _lego_v5():
+        cmd = ["lego", "run"] + base_flags
+        for domain in domains:
+            cmd += ["-d", domain]
+        return cmd
+    cmd = ["lego"] + base_flags
+    for domain in domains:
+        cmd += ["--domains", domain]
+    cmd.append("renew" if use_renew else "run")
+    return cmd
+
 # Kuratierte Liste von lego-DNS-Providern: env = [(ENV_VAR, Beschreibung), ...]
 PROVIDERS = {
     "cloudflare": {
@@ -460,21 +531,23 @@ def _issue_manual(cert, renew, dns_args: list[str]):
     open(records_file, "w").close()
     domains = json.loads(cert["domains"])
     crt, _ = cert_paths(cert)
-    cmd = [
-        "lego", "--accept-tos",
+    base_flags = [
+        "--accept-tos",
         "--path", ACME_DIR,
         "--email", cert["email"] or "admin@example.com",
-        "--dns", "manual",
+        # lego manual ruft kein Skript auf – wir lesen die Challenge aus dem
+        # Log. Daher: exec-Modus mit unseren Hooks.
+        "--dns", "exec",
     ] + dns_args
-    for d in domains:
-        cmd += ["--domains", d]
-    cmd.append("renew" if renew and os.path.exists(crt) else "run")
+    try:
+        cmd = _lego_cmd(base_flags, domains, renew and os.path.exists(crt))
+    except Exception:
+        _set(cert_id, status="error", message="lego-Aufruf konnte nicht gebaut werden")
+        _cleanup_manual(cert)
+        return
     env = dict(os.environ)
     env["LEGO_MANUAL_CONFIRM_FILE"] = confirm_file
     env["LEGO_MANUAL_RECORDS_FILE"] = records_file
-    # lego manual ruft kein Skript auf – wir lesen die Challenge aus dem Log.
-    # Daher: --dns.exec-Modus mit unseren Hooks.
-    cmd = [c if c != "manual" else "exec" for c in cmd]
     env["EXEC_PATH"] = present
     env["EXEC_CLEANUP_PATH"] = cleanup
     env["EXEC_MODE"] = ""
@@ -534,6 +607,13 @@ def issue(cert_id, renew=False):
         _issue_manual(cert, renew, dns_args)
         return
 
+    try:
+        # v5-Bestaende einmalig migrieren (no-op bei v4 oder frischem Verzeichnis)
+        _migrate_legacy_lego_dir()
+    except RuntimeError as exc:
+        _set(cert_id, status="error", message=str(exc))
+        return
+
     _set(cert_id, status="issuing", message="")
     cfg = json.loads(cert["provider_config"] or "{}")
     if (
@@ -551,8 +631,7 @@ def issue(cert_id, renew=False):
                     " hinterlegen",
         )
         return
-    cmd = [
-        "lego",
+    base_flags = [
         "--accept-tos",
         "--path", ACME_DIR,
         "--email", cert["email"] or "admin@example.com",
@@ -560,20 +639,18 @@ def issue(cert_id, renew=False):
     env = dict(os.environ)
     try:
         if provider == "technitium":
-            cmd += ["--dns", "exec"]
+            base_flags += ["--dns", "exec"]
             env.update(_technitium_env(cfg))
         else:
-            cmd += ["--dns", provider]
+            base_flags += ["--dns", provider]
             # Nur die für diesen Provider deklarierten Env-Keys durchreichen
             allowed = {k for k, _ in PROVIDERS.get(provider, {}).get("env", [])}
             env.update({k: v for k, v in cfg.items() if v and k in allowed})
     except ValueError as exc:
         _set(cert_id, status="error", message=str(exc))
         return
-    for d in domains:
-        cmd += ["--domains", d]
     crt, _ = cert_paths(cert)
-    cmd.append("renew" if renew and os.path.exists(crt) else "run")
+    cmd = _lego_cmd(base_flags, domains, renew and os.path.exists(crt))
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=900, env=env

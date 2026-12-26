@@ -332,6 +332,110 @@ def test_validate_provider_config_cloudns_requires_id_and_password(env):
         )
 
 
+def test_lego_version_probe_detects_v4_and_v5(env, monkeypatch):
+    import app.services.certs as certsvc
+
+    def fake_run(cmd, **kwargs):
+        if "--version" in cmd or "version" in cmd:
+            out = fake_run.output
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    for output, expected in (
+        ("lego version v5.1.0 linux/amd64", True),
+        ("lego version 4.23.1 linux/amd64", False),
+        ("", False),
+    ):
+        monkeypatch.setattr(certsvc, "_lego_major", None)
+        fake_run.output = output
+        monkeypatch.setattr(certsvc.subprocess, "run", fake_run)
+        assert certsvc._lego_v5() is expected
+
+
+def test_lego_v5_puts_flags_after_run_command(env, acme, monkeypatch):
+    """v5: 'lego run --flags -d domain' – globale Flags gibt es nicht mehr
+    und 'renew' existiert nicht (run erneuert selbst)."""
+    monkeypatch.setattr(acme, "_lego_major", 5)
+    monkeypatch.setattr(acme, "_lego_migrated", True)
+    db = env["db"]
+    cid = db.execute(
+        "INSERT INTO certificates (name, domains, email, dns_provider, provider_config)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("lego-v5", '["example.com", "*.example.com"]', "admin@example.com",
+         "cloudflare", json.dumps({"CLOUDFLARE_DNS_API_TOKEN": "t"})),
+    )
+    cert = db.one("SELECT * FROM certificates WHERE id = ?", (cid,))
+    crt = Path(acme.cert_paths(cert)[0])
+    crt.parent.mkdir(parents=True, exist_ok=True)
+    crt.write_bytes(b"existing certificate")  # Erneuerungs-Fall
+
+    calls = []
+    monkeypatch.setattr(
+        acme.subprocess, "run",
+        lambda cmd, **kwargs: (
+            calls.append(cmd),
+            crt.write_bytes(b"issued certificate"),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )[-1],
+    )
+    monkeypatch.setattr(acme, "deploy_cert", lambda cert_id: None)
+    acme.issue(cid, renew=True)
+
+    assert len(calls) == 1
+    cmd = calls[0]
+    assert cmd[:2] == ["lego", "run"]
+    assert "renew" not in cmd
+    run_index = cmd.index("run")
+    assert cmd.index("--accept-tos") > run_index
+    assert cmd.index("--dns") > run_index
+    assert cmd[cmd.index("--dns") + 1] == "cloudflare"
+    # Domains via -d hinter dem Kommando
+    domains = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-d"]
+    assert domains == ["example.com", "*.example.com"]
+    assert "--domains" not in cmd
+    assert cmd.index("example.com") > run_index
+
+
+def test_lego_v5_migrates_legacy_account_layout_once(env, acme, monkeypatch):
+    monkeypatch.setattr(acme, "_lego_major", 5)
+    monkeypatch.setattr(acme, "_lego_migrated", False)
+
+    legacy_dir = Path(acme.ACME_DIR) / "accounts" / "acme.example.com" / "admin"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "account.json").write_text("{}")
+
+    db = env["db"]
+    cid = db.execute(
+        "INSERT INTO certificates (name, domains, email, dns_provider, provider_config)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("lego-v5-migrate", '["example.com"]', "admin@example.com",
+         "cloudflare", json.dumps({"CLOUDFLARE_DNS_API_TOKEN": "t"})),
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(acme.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        acme.x509, "load_pem_x509_certificate",
+        lambda data: SimpleNamespace(
+            not_valid_after_utc=datetime(2030, 1, 1, tzinfo=timezone.utc)
+        ),
+    )
+    acme.issue(cid)
+    assert calls[0][:2] == ["lego", "migrate"]
+    assert calls[0][calls[0].index("--path") + 1] == acme.ACME_DIR
+    assert calls[1][:2] == ["lego", "run"]
+
+    # Migration läuft nur einmal pro Prozess
+    calls.clear()
+    acme.issue(cid)
+    assert all(c[1] != "migrate" for c in calls)
+    assert calls[0][:2] == ["lego", "run"]
+
+
 def test_cloudns_issuance_rejects_legacy_entries_with_both_ids(env, acme, monkeypatch):
     """Legacy-DB-Einträge mit beiden IDs werden beim Ausstellen laut abgewiesen,
     statt stillschweigend am falschen Konto zu agieren."""
@@ -458,10 +562,14 @@ def test_manual_challenge_flow(env):
 
 
 @pytest.fixture()
-def acme(env):
+def acme(env, monkeypatch):
     import app.services.certs as certsvc
 
-    return importlib.reload(certsvc)
+    importlib.reload(certsvc)
+    # lego-Version-Cache für deterministische Tests festpinnen
+    monkeypatch.setattr(certsvc, "_lego_major", 4)
+    monkeypatch.setattr(certsvc, "_lego_migrated", True)
+    return certsvc
 
 
 @pytest.mark.parametrize(("value", "expected"), [
