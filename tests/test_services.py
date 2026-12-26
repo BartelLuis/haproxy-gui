@@ -446,7 +446,7 @@ def test_lego_v5_migrates_legacy_account_layout_once(env, acme, monkeypatch):
     calls = []
 
     def fake_run(cmd, **kwargs):
-        calls.append(cmd)
+        calls.append((cmd, kwargs))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(acme.subprocess, "run", fake_run)
@@ -457,15 +457,52 @@ def test_lego_v5_migrates_legacy_account_layout_once(env, acme, monkeypatch):
         ),
     )
     acme.issue(cid)
-    assert calls[0][:2] == ["lego", "migrate"]
-    assert calls[0][calls[0].index("--path") + 1] == acme.ACME_DIR
-    assert calls[1][:2] == ["lego", "run"]
+    migrate_cmd, migrate_kwargs = calls[0]
+    assert migrate_cmd[:2] == ["lego", "migrate"]
+    assert migrate_cmd[migrate_cmd.index("--path") + 1] == acme.ACME_DIR
+    # lego v5 fragt interaktiv "Continue?" – die Bestätigung muss per stdin kommen
+    assert migrate_kwargs["input"] == "y\n"
+    assert calls[1][0][:2] == ["lego", "run"]
 
     # Migration läuft nur einmal pro Prozess
     calls.clear()
     acme.issue(cid)
-    assert all(c[1] != "migrate" for c in calls)
-    assert calls[0][:2] == ["lego", "run"]
+    assert all(c[0][1] != "migrate" for c in calls)
+    assert calls[0][0][:2] == ["lego", "run"]
+
+
+def test_lego_v5_migration_failure_surfaces_fatal_tail(env, acme, monkeypatch):
+    """Schlägt 'lego migrate' fehl, landet der Fehler in der Zertifikatsmeldung;
+    lego darf nicht ohne Migration weiterlaufen."""
+    monkeypatch.setattr(acme, "_lego_major", 5)
+    monkeypatch.setattr(acme, "_lego_migrated", False)
+
+    legacy_dir = Path(acme.ACME_DIR) / "accounts" / "acme.example.com" / "admin"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "account.json").write_text("{}")
+
+    db = env["db"]
+    cid = db.execute(
+        "INSERT INTO certificates (name, domains, email, dns_provider, provider_config)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("lego-v5-migrate-fail", '["example.com"]', "admin@example.com",
+         "cloudflare", json.dumps({"CLOUDFLARE_DNS_API_TOKEN": "t"})),
+    )
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[1] == "migrate", "lego run darf ohne Migration nicht starten"
+        return SimpleNamespace(
+            returncode=1, stdout="",
+            stderr='WARN Please create a backup of "/data/acme" before the migration.\n'
+                   "FATAL Could not read from the console",
+        )
+
+    monkeypatch.setattr(acme.subprocess, "run", fake_run)
+    acme.issue(cid)
+    cert = db.one("SELECT * FROM certificates WHERE id = ?", (cid,))
+    assert cert["status"] == "error"
+    assert "lego migrate fehlgeschlagen" in cert["message"]
+    assert "Could not read from the console" in cert["message"]
 
 
 def test_cloudns_issuance_rejects_legacy_entries_with_both_ids(env, acme, monkeypatch):
