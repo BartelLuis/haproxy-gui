@@ -201,7 +201,9 @@ Unter **Benutzer → + API-Token** einen Token erzeugen und verwenden:
 curl -H "Authorization: Bearer hg_…" http://localhost:8080/api/clusters
 # Deploy auslösen:
 curl -X POST -H "Authorization: Bearer hg_…" -H "Content-Type: application/json" \
-  -
+  -d '{"validate_only": false}' \
+  http://localhost:8080/api/clusters/1/deploy
+```
 
 ## LDAP / Active Directory Login
 
@@ -243,8 +245,7 @@ python -m pytest tests/ -v
 auf `main` und bei Tags `v*` ein Multi-Arch-Image (linux/amd64 + linux/arm64) und lädt
 es nach **ghcr.io** hoch (`ghcr.io/bartelluis/haproxy-gui`). Tags: `latest`, Branch,
 `sha-<kurz>`, und bei Releases `v1.2.3`, `1.2`, `1`. Es werden nur die Standard-
-`GITHUB_TOKEN`-Rechte (`packages: write`) genutzt – kein zusätzliches Secret nötig.d '{"validate_only": false}' http://localhost:8080/api/clusters/1/deploy
-```
+`GITHUB_TOKEN`-Rechte (`packages: write`) genutzt – kein zusätzliches Secret nötig.
 
 ## Remote-Nodes einbinden
 
