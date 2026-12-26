@@ -599,6 +599,11 @@ def test_clean_config_block_rejects_sections_and_code_execution():
         "lua-load /tmp/evil.lua",
         "module-load evil.so",
         "stats socket *:9999 level admin",
+        # Whitespace-Umgehungsversuche des Directive-Checks
+        "stats    socket *:9999 level admin",
+        "stats\tsocket *:9999 level admin",
+        "  LUA-LOAD  /tmp/evil.lua  ",
+        "lua-load-per-thread /tmp/evil.lua",
         "frontend evil\n  bind *:80",
         "# ok\nbackend evil",
         "resolvers evil\n  nameserver n 10.0.0.9",
@@ -608,6 +613,12 @@ def test_clean_config_block_rejects_sections_and_code_execution():
     assert validate.clean_config_block(
         "# Kommentar\ntune.bufsize 16384\nlog stdout format raw local0 info"
     ).startswith("# Kommentar")
+
+
+def test_clean_config_block_allows_stats_directives_without_socket():
+    from app.services import validate
+
+    assert validate.clean_config_block("stats timeout 30s") == "stats timeout 30s"
 
 
 def test_clean_webhook_url_rejects_non_http_schemes():

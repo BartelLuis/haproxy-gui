@@ -149,19 +149,25 @@ DANGEROUS_CONFIG_DIRECTIVES = (
 )
 
 
+def _matches_directive(tokens, directive):
+    """Token-weiser Vergleich – robust gegen beliebigen Whitespace zwischen Tokens."""
+    parts = directive.split()
+    return tokens[: len(parts)] == parts
+
+
 def clean_config_block(value, field="Wert"):
     """Mehrzeiliger freier Config-Block: keine Sektions-Keywords, keine Code-Ausführung."""
     for raw_line in (value or "").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        first = line.split(None, 1)[0].lower()
+        tokens = line.lower().split()
+        first = tokens[0]
         if first in CONFIG_SECTION_KEYWORDS or first.split("(", 1)[0] in CONFIG_SECTION_KEYWORDS:
             raise ValueError(
                 f"{field}: Sektions-Keyword '{first}' ist in freien Config-Blöcken nicht erlaubt"
             )
-        lowered = line.lower()
-        if any(lowered.startswith(d) for d in DANGEROUS_CONFIG_DIRECTIVES):
+        if any(_matches_directive(tokens, d) for d in DANGEROUS_CONFIG_DIRECTIVES):
             raise ValueError(
                 f"{field}: '{first}' ist in freien Config-Blöcken nicht erlaubt"
             )
