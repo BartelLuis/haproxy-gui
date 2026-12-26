@@ -570,3 +570,169 @@ def test_invalid_stored_acme_settings_fail_before_starting_lego(
     assert cert is not None
     assert cert["status"] == "error"
     assert cert["message"]
+
+
+# ---------------- Security-Regressionstests ----------------
+
+def test_clean_balance_rejects_injection():
+    from app.services import validate
+
+    assert validate.clean_balance("roundrobin") == "roundrobin"
+    assert validate.clean_balance("url_param sid") == "url_param sid"
+    assert validate.clean_balance("hdr(host)") == "hdr(host)"
+    assert validate.clean_balance("random(2)") == "random(2)"
+    for malicious in (
+        "roundrobin\nbackend evil",
+        "roundrobin server evil 10.0.0.9:4444 check",
+        "hdr(host) use_domain_only; shutdown",
+        "roundrobin;shutdown",
+    ):
+        with pytest.raises(ValueError):
+            validate.clean_balance(malicious)
+
+
+def test_clean_config_block_rejects_sections_and_code_execution():
+    from app.services import validate
+
+    for block in (
+        "program evil\n  command /bin/sh",
+        "lua-load /tmp/evil.lua",
+        "module-load evil.so",
+        "stats socket *:9999 level admin",
+        # Whitespace-Umgehungsversuche des Directive-Checks
+        "stats    socket *:9999 level admin",
+        "stats\tsocket *:9999 level admin",
+        "  LUA-LOAD  /tmp/evil.lua  ",
+        "lua-load-per-thread /tmp/evil.lua",
+        "frontend evil\n  bind *:80",
+        "# ok\nbackend evil",
+        "resolvers evil\n  nameserver n 10.0.0.9",
+    ):
+        with pytest.raises(ValueError):
+            validate.clean_config_block(block, "global_extra")
+    assert validate.clean_config_block(
+        "# Kommentar\ntune.bufsize 16384\nlog stdout format raw local0 info"
+    ).startswith("# Kommentar")
+
+
+def test_clean_config_block_allows_stats_directives_without_socket():
+    from app.services import validate
+
+    assert validate.clean_config_block("stats timeout 30s") == "stats timeout 30s"
+
+
+def test_clean_webhook_url_rejects_non_http_schemes():
+    from app.services import validate
+
+    assert validate.clean_webhook_url("") == ""
+    assert validate.clean_webhook_url("https://hooks.example.com/x").startswith("https://")
+    for url in ("file:///etc/passwd", "ftp://x/y", "http://user:pass@host/x", "gopher://x"):
+        with pytest.raises(ValueError):
+            validate.clean_webhook_url(url)
+
+
+def test_validate_provider_config_rejects_unknown_keys_and_meta_characters():
+    from app.services import certs as certsvc
+
+    cfg = certsvc.validate_provider_config(
+        "technitium",
+        {"TECHNITIUM_SERVER": "http://192.0.2.1:5380", "TECHNITIUM_TOKEN": "abc123"},
+    )
+    assert cfg == {
+        "TECHNITIUM_SERVER": "http://192.0.2.1:5380",
+        "TECHNITIUM_TOKEN": "abc123",
+    }
+    with pytest.raises(ValueError, match="Unbekannter Konfigurationsschlüssel"):
+        certsvc.validate_provider_config("technitium", {"EVIL": "x"})
+    with pytest.raises(ValueError):
+        certsvc.validate_provider_config("technitium", {"TECHNITIUM_SERVER": "file:///e"})
+    with pytest.raises(ValueError):
+        certsvc.validate_provider_config("technitium", {"TECHNITIUM_TOKEN": "a; rm -rf /"})
+    with pytest.raises(ValueError):
+        certsvc.validate_provider_config("technitium", {"TECHNITIUM_TOKEN": "a\nb"})
+
+
+def test_alert_settings_smtp_password_is_encrypted_at_rest(env):
+    from app.services import alerting
+
+    alerting.save_settings({"enabled": 0, "smtp_pass": "geheim123", "smtp_host": ""})
+    row = env["db"].one("SELECT * FROM alert_settings WHERE id = 1")
+    assert row["smtp_pass"].startswith("enc:")
+    assert "geheim123" not in row["smtp_pass"]
+    assert alerting.get_settings()["smtp_pass"] == "geheim123"
+
+
+def test_alert_settings_reject_file_webhook_urls(env):
+    from app.services import alerting
+
+    with pytest.raises(ValueError, match="Webhook-URL"):
+        alerting.save_settings({"webhook_url": "file:///etc/passwd"})
+    alerting.save_settings({"webhook_url": "https://hooks.example.com/x"})
+    assert alerting.get_settings()["webhook_url"] == "https://hooks.example.com/x"
+
+
+def test_ldap_bind_password_is_encrypted_at_rest(env):
+    from app.services import ldapsvc
+
+    ldapsvc.save_settings(
+        {"enabled": 0, "server_uri": "ldaps://ldap.example.com", "bind_password": "topsecret"}
+    )
+    row = env["db"].one("SELECT value FROM alert_state WHERE key = 'ldap_settings'")
+    assert "topsecret" not in row["value"]
+    settings = ldapsvc.get_settings()
+    assert settings["bind_password"] == "topsecret"
+    assert settings["use_tls"] == 1
+
+
+def test_ldap_settings_reject_non_ldap_uri(env):
+    from app.services import ldapsvc
+
+    with pytest.raises(ValueError, match="ldap"):
+        ldapsvc.save_settings({"server_uri": "http://evil", "bind_password": ""})
+
+
+def test_ssh_host_key_verification_blocks_key_type_switch(env, tmp_path, monkeypatch):
+    import paramiko
+
+    from app.services import sshclient
+
+    monkeypatch.setattr(sshclient, "KNOWN_HOSTS", str(tmp_path / "known_hosts"))
+
+    rsa = paramiko.RSAKey.generate(2048)
+    policy = sshclient._VerifyHostKey()
+    policy.missing_host_key(None, "host1", rsa)  # TOFU: erster Key wird akzeptiert
+
+    # MITM mit anderem Key-Typ darf nicht akzeptiert werden
+    with pytest.raises(paramiko.SSHException, match="ge\u00e4ndert"):
+        policy.missing_host_key(None, "host1", paramiko.ECDSAKey.generate())
+
+    # MITM mit gleichem Key-Typ, anderem Key ebenso nicht
+    with pytest.raises(paramiko.SSHException, match="ge\u00e4ndert"):
+        policy.missing_host_key(None, "host1", paramiko.RSAKey.generate(2048))
+
+    # Passender, bereits gespeicherter Key bleibt akzeptiert
+    policy.missing_host_key(None, "host1", rsa)
+
+
+def test_keepalived_auth_pass_is_masked_in_get(env, cluster):
+    from app.routers import keepalived as router
+    from app.services import keepalived as ksvc
+
+    cid = cluster["cluster"]["id"]
+    nid = cluster["node"]["id"]
+    body = router.KeepalivedIn(
+        vip="192.0.2.10/24", iface="eth0", vr_id=51, auth_pass="sneaky",
+        nodes=[router.KeepalivedNodeIn(node_id=nid)],
+    )
+    router.put_keepalived(cid, body, user={"username": "tester"})
+
+    data = router.get_keepalived(cid, user={"username": "tester"})
+    assert data["config"]["auth_pass"] == "***"
+    assert ksvc.get_cluster_config(cid)["config"]["auth_pass"] == "sneaky"
+
+    body_masked = router.KeepalivedIn(
+        vip="192.0.2.10/24", iface="eth0", vr_id=52, auth_pass="***",
+        nodes=[router.KeepalivedNodeIn(node_id=nid)],
+    )
+    router.put_keepalived(cid, body_masked, user={"username": "tester"})
+    assert ksvc.get_cluster_config(cid)["config"]["auth_pass"] == "sneaky"

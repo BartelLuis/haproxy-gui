@@ -63,4 +63,18 @@ Der Code wurde einem Security-Review unterzogen; die wichtigsten behobenen Punkt
 - Kein Login-Rate-Limit → **Rate-Limiting + Lockout + Audit**
 - Secrets im Klartext → **Fernet-Verschlüsselung** in der DB
 
+Zweite Audit-Runde (Behoben):
+
+- SSH-MITM über Key-Typ-Wechsel → Prüfung gegen **alle** gespeicherten Host-Keys
+- Runtime-Kommando-Injektion über `map_id` (Viewer → Admin-Socket) → **Ziffern-Validierung + Einzeilen-Zwang** für Runtime-Befehle
+- HAProxy-Config-Injektion über `global_extra`/`defaults_extra`/`balance` (u. a. `program`-Sektion = Root-RCE) → **Sektions-Keyword-Blockliste + exakte balance-Whitelist**
+- `provider_config` unvalidiert (Technitium-Hook) → **Key-/Zeichensatz-Validierung**
+- SMTP-`starttls` ohne Zertifikatsprüfung, `ldaps://` ohne Validierung → **CERT_REQUIRED erzwingen**
+- Webhook `file://`/SSRF → **Nur http/https ohne URL-Credentials**
+- SMTP-/LDAP-Passwörter im Klartext in der DB → **Fernet-Verschlüsselung** (rückwärtskompatibel)
+- VRRP-`auth_pass` an alle Rollen ausgeliefert → **Maskiert**, Preview nur für Operator+
+- Rollen-Änderung greift erst nach Token-Ablauf → **Rolle wird pro Request aus der DB gelesen** (Sofort-Widerruf)
+- MFA-Endpunkte faktisch admin-only → **Selbstverwaltung für alle lokalen Benutzer**
+- Exception-Texte an Clients (SSH-Pfade, Hostnamen) → **generische Fehler + serverseitiges Logging**
+
 Gefundene Schwachstellen bitte als Issue melden.

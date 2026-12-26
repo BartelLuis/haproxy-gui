@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .. import auth
@@ -33,7 +33,10 @@ def put_settings(body: LdapSettingsIn, user=Depends(auth.require_role("admin")))
     data = body.model_dump()
     if data.get("bind_password") == "***":
         data["bind_password"] = ""
-    ldapsvc.save_settings(data)
+    try:
+        ldapsvc.save_settings(data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     audit(user["username"], "ldap.settings", "")
     return {"ok": True}
 

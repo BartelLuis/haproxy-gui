@@ -53,11 +53,16 @@ def _validate(body: BackendIn):
     if body.mode not in ("http", "tcp"):
         raise HTTPException(400, "Mode muss http oder tcp sein")
     try:
+        v.clean_balance(body.balance, "balance")
         v.clean_name(body.name, "Backend-Name")
         v.no_newline(body.check_path, "check_path")
         v.no_newline(body.check_expect, "check_expect")
         v.no_newline(body.extra, "extra")
         for server in body.servers:
+            if not 1 <= server.port <= 65535:
+                raise ValueError(
+                    f"Server '{server.name}': Port muss zwischen 1 und 65535 liegen"
+                )
             v.clean_name(server.name, "Server-Name")
             server.host = v.clean_host(server.host, "Server-Host")
             server.ssl_verify = server.ssl and server.ssl_verify

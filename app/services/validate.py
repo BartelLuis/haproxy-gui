@@ -114,3 +114,76 @@ def no_newline(value, field="Wert"):
     if "\n" in value or "\r" in value:
         raise ValueError(f"{field} darf keinen Zeilenumbruch enthalten")
     return value
+
+
+# HAProxy balance-Algorithmen mit exakt erlaubten Parametern
+_BALANCE_PATTERNS = tuple(
+    re.compile(p)
+    for p in (
+        r"roundrobin", r"static-rr", r"leastconn", r"first", r"source",
+        r"uri( depth [1-9][0-9]{0,4})?( whole)?( len [1-9][0-9]{0,4})?( path-only)?",
+        r"url_param [A-Za-z0-9_.\-]{1,64}( check_post)?",
+        r"hdr\([A-Za-z0-9_\-]{1,64}\)( use_domain_only)?",
+        r"rdp-cookie(\([A-Za-z0-9_.\-]{1,64}\))?",
+        r"random(\([1-9][0-9]{0,3}\))?",
+    )
+)
+
+
+def clean_balance(value, f="Balance"):
+    value = (value or "roundrobin").strip() or "roundrobin"
+    if not any(pattern.fullmatch(value) for pattern in _BALANCE_PATTERNS):
+        raise ValueError(f"Ungültiger Wert für {f}: {value!r}")
+    return no_newline(value, f)
+
+
+# Keywords, die eine neue HAProxy-Konfigurationssektion beginnen (RCE-/Umgehungsschutz)
+CONFIG_SECTION_KEYWORDS = (
+    "global", "defaults", "frontend", "backend", "listen", "program",
+    "userlist", "cache", "mailers", "ring", "http-errors", "log-forward",
+    "resolvers", "agents", "fcgi-app", "crt-store", "tls-engine", "lua",
+)
+# Direktiven mit Code-Ausführung oder Authentifizierungs-Bypass
+DANGEROUS_CONFIG_DIRECTIVES = (
+    "lua-load", "lua-load-per-thread", "module-load", "stats socket",
+)
+
+
+def _matches_directive(tokens, directive):
+    """Token-weiser Vergleich – robust gegen beliebigen Whitespace zwischen Tokens."""
+    parts = directive.split()
+    return tokens[: len(parts)] == parts
+
+
+def clean_config_block(value, field="Wert"):
+    """Mehrzeiliger freier Config-Block: keine Sektions-Keywords, keine Code-Ausführung."""
+    for raw_line in (value or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.lower().split()
+        first = tokens[0]
+        if first in CONFIG_SECTION_KEYWORDS or first.split("(", 1)[0] in CONFIG_SECTION_KEYWORDS:
+            raise ValueError(
+                f"{field}: Sektions-Keyword '{first}' ist in freien Config-Blöcken nicht erlaubt"
+            )
+        if any(_matches_directive(tokens, d) for d in DANGEROUS_CONFIG_DIRECTIVES):
+            raise ValueError(
+                f"{field}: '{first}' ist in freien Config-Blöcken nicht erlaubt"
+            )
+    return value or ""
+
+
+def clean_webhook_url(value, f="Webhook-URL"):
+    """Nur http/https-URLs ohne Zugangsdaten zulassen (SSRF-/file://-Schutz)."""
+    from urllib.parse import urlsplit
+
+    url = (value or "").strip()
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"{f}: nur http/https mit Host erlaubt")
+    if "@" in parts.netloc:
+        raise ValueError(f"{f}: keine Zugangsdaten in der URL erlaubt")
+    return url

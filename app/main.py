@@ -39,6 +39,8 @@ app = FastAPI(
 app.include_router(auth_routes.router)
 for r in (users.router, alerts.router, ldaprouter.router):
     app.include_router(r, dependencies=[Depends(auth.require_role("admin"))])
+# MFA-Selbstverwaltung für alle Rollen (nicht admin-only)
+app.include_router(users.mfa_router, dependencies=[Depends(auth.require_auth)])
 for r in (
     clusters.router,
     frontends.router,

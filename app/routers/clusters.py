@@ -54,6 +54,16 @@ def node_public(node):
     return n
 
 
+def _validate_cluster(body: ClusterIn):
+    """Verbietet Config-Injektion über die freien Extra-Felder."""
+    try:
+        v.clean_name(body.name, "Cluster-Name")
+        v.clean_config_block(body.global_extra, "global_extra")
+        v.clean_config_block(body.defaults_extra, "defaults_extra")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _get_cluster(cid):
     cluster = dbmod.one("SELECT * FROM clusters WHERE id = ?", (cid,))
     if not cluster:
@@ -83,6 +93,7 @@ def list_clusters():
 
 @router.post("/clusters")
 def create_cluster(body: ClusterIn, user=Depends(auth.require_auth)):
+    _validate_cluster(body)
     try:
         cid = dbmod.execute(
             "INSERT INTO clusters (name, description, global_extra, defaults_extra)"
@@ -98,6 +109,7 @@ def create_cluster(body: ClusterIn, user=Depends(auth.require_auth)):
 @router.put("/clusters/{cid}")
 def update_cluster(cid: int, body: ClusterIn, user=Depends(auth.require_auth)):
     _get_cluster(cid)
+    _validate_cluster(body)
     dbmod.execute(
         "UPDATE clusters SET name=?, description=?, global_extra=?, defaults_extra=?"
         " WHERE id=?",
@@ -120,6 +132,10 @@ def _validate_node(body):
     try:
         v.clean_name(body.name, "Node-Name")
         body.host = v.clean_host(body.host, "Host")
+        if not 1 <= body.ssh_port <= 65535:
+            raise ValueError("SSH-Port muss zwischen 1 und 65535 liegen")
+        if body.socket_port and not 1 <= body.socket_port <= 65535:
+            raise ValueError("Socket-Port muss zwischen 1 und 65535 liegen")
         v.clean_path(body.config_path, "config_path")
         v.clean_path(body.cert_dir, "cert_dir")
         if body.socket_path:

@@ -669,3 +669,69 @@ def test_compare_configs(server):
     )
     assert res.status_code == 200
     assert "keine Unterschiede" in res.json()["diff"]
+
+
+def test_operator_can_manage_own_mfa(server):
+    token = _login(server)
+    requests.post(
+        server + "/api/users",
+        json={"username": "op_mfa", "password": "pw12345", "role": "operator"},
+        headers=_h(token),
+    )
+    op_token = _login(server, "op_mfa", "pw12345")
+    status = requests.get(server + "/api/users/me/mfa", headers=_h(op_token))
+    assert status.status_code == 200
+    assert status.json() == {"enabled": False}
+    setup = requests.post(server + "/api/users/me/mfa/setup", headers=_h(op_token))
+    assert setup.status_code == 200, setup.text
+    assert setup.json()["secret"]
+
+
+def test_cluster_config_injection_is_rejected(server):
+    token = _login(server)
+    res = requests.post(
+        server + "/api/clusters",
+        json={
+            "name": "injected",
+            "global_extra": "program evil\n  command /bin/sh -c 'x'",
+        },
+        headers=_h(token),
+    )
+    assert res.status_code == 400
+    assert "global_extra" in res.json()["detail"]
+    res = requests.post(
+        server + "/api/clusters",
+        json={"name": "injected2", "defaults_extra": "timeout check 5s\nbackend evil"},
+        headers=_h(token),
+    )
+    assert res.status_code == 400
+
+
+def test_map_entries_rejects_newline_in_map_id(server):
+    token = _login(server)
+    res = requests.get(
+        server + "/api/stats/nodes/1/maps/0%0Aclear%20table%20x/entries",
+        headers=_h(token),
+    )
+    assert res.status_code == 400
+
+
+def test_downgraded_user_token_loses_privileges_immediately(server):
+    token = _login(server)
+    requests.post(
+        server + "/api/users",
+        json={"username": "tempadmin", "password": "pw12345", "role": "admin"},
+        headers=_h(token),
+    )
+    temp_token = _login(server, "tempadmin", "pw12345")
+    assert requests.get(server + "/api/users", headers=_h(temp_token)).status_code == 200
+
+    users = requests.get(server + "/api/users", headers=_h(token)).json()
+    uid = next(u["id"] for u in users if u["username"] == "tempadmin")
+    requests.put(
+        server + f"/api/users/{uid}",
+        json={"username": "tempadmin", "role": "operator", "password": ""},
+        headers=_h(token),
+    )
+    # Der noch gültige Token des herabgestuften Users darf keine Admin-Rechte mehr haben
+    assert requests.get(server + "/api/users", headers=_h(temp_token)).status_code == 403

@@ -197,6 +197,13 @@ def require_auth(request: Request):
                 user = verify_token(raw)
     if not user:
         raise HTTPException(status_code=401, detail="Nicht authentifiziert")
+    if user["id"] > 0:
+        # Rolle und Existenz des Benutzers aus der DB nachschlagen:
+        # heruntergestufte oder gelöschte Konten verlieren sofort ihre Rechte.
+        row = db.one("SELECT role FROM users WHERE id = ?", (user["id"],))
+        if not row:
+            raise HTTPException(status_code=401, detail="Sitzung ist ungültig")
+        user["role"] = row["role"]
     if user["role"] not in ROLE_LEVEL:
         raise HTTPException(status_code=403, detail="Unbekannte Rolle")
     if user["role"] == "viewer" and request.method not in ("GET", "HEAD", "OPTIONS"):

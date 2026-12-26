@@ -47,6 +47,8 @@ def _cert_ids(body: FrontendIn, fid: int | None = None):
 def _validate(body: FrontendIn, cert_ids: list[int]):
     if body.mode not in ("http", "tcp"):
         raise HTTPException(400, "Mode muss http oder tcp sein")
+    if not 1 <= body.port <= 65535:
+        raise HTTPException(400, "Port muss zwischen 1 und 65535 liegen")
     if body.bind_family not in ("ipv4", "ipv6", "dual"):
         raise HTTPException(400, "Bind-Familie muss ipv4, ipv6 oder dual sein")
     if body.rate_limit_requests < 0 or body.rate_limit_requests > 100000:
