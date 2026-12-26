@@ -54,6 +54,10 @@ def _migrate_legacy_lego_dir():
     legacy = glob.glob(os.path.join(ACME_DIR, "accounts", "*", "*", "account.json"))
     if legacy:
         try:
+            # lego v5 bricht die Migration mit einem stat-Fehler ab, wenn das
+            # certificates-Verzeichnis (noch) nicht existiert – z. B. auf
+            # frischen Volumes, auf denen noch nie ein Zertifikat lag.
+            os.makedirs(os.path.join(ACME_DIR, "certificates"), exist_ok=True)
             proc = subprocess.run(
                 ["lego", "migrate", "--path", ACME_DIR],
                 input="y\n", capture_output=True, text=True, timeout=60,

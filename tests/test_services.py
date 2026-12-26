@@ -462,6 +462,8 @@ def test_lego_v5_migrates_legacy_account_layout_once(env, acme, monkeypatch):
     assert migrate_cmd[migrate_cmd.index("--path") + 1] == acme.ACME_DIR
     # lego v5 fragt interaktiv "Continue?" – die Bestätigung muss per stdin kommen
     assert migrate_kwargs["input"] == "y\n"
+    # lego v5 globbt das certificates-Verzeichnis; die App legt es vorher an
+    assert (Path(acme.ACME_DIR) / "certificates").is_dir()
     assert calls[1][0][:2] == ["lego", "run"]
 
     # Migration läuft nur einmal pro Prozess
