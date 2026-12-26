@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     role TEXT DEFAULT 'viewer',
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -253,6 +254,13 @@ def init_db():
     }
     if "ssl_verify" not in server_columns:
         db.execute("ALTER TABLE servers ADD COLUMN ssl_verify INTEGER DEFAULT 0")
+    user_columns = {
+        row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "token_version" not in user_columns:
+        db.execute(
+            "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+        )
     keepalived_columns = {
         row["name"] for row in db.execute("PRAGMA table_info(keepalived)").fetchall()
     }

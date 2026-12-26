@@ -4,7 +4,7 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from .. import auth
+from .. import auth, db as dbmod
 from ..db import audit
 from ..services import ldapsvc
 
@@ -15,6 +15,11 @@ class LoginIn(BaseModel):
     username: str
     password: str
     totp: str = ""
+
+
+class PasswordChangeIn(BaseModel):
+    old_password: str
+    new_password: str
 
 
 def _trusted_proxy_networks():
@@ -128,7 +133,7 @@ def login(body: LoginIn, request: Request, response: Response):
     )
     audit(user["username"], "login", f"IP {ip}")
     return {"token": token, "username": user["username"], "role": user["role"],
-            "mfa_required": False}
+            "local": user.get("id", 0) > 0, "mfa_required": False}
 
 
 @router.post("/logout")
@@ -139,4 +144,39 @@ def logout(response: Response):
 
 @router.get("/me")
 def me(user=Depends(auth.require_auth)):
-    return {"username": user["username"], "role": user["role"]}
+    return {
+        "username": user["username"],
+        "role": user["role"],
+        "local": user["id"] > 0,
+    }
+
+
+@router.post("/me/password")
+def change_password(
+    body: PasswordChangeIn, request: Request, response: Response,
+    user=Depends(auth.require_self),
+):
+    """Selbstständiger Passwortwechsel; alle anderen Sitzungen werden ungültig."""
+    if user["id"] <= 0:
+        raise HTTPException(400, "Passwortwechsel ist nur für lokale Benutzer möglich")
+    row = dbmod.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+    if not row:
+        raise HTTPException(401, "Sitzung ist ungültig")
+    if not auth.verify_password(body.old_password, row["password_hash"]):
+        audit(row["username"], "password.change_failed", "")
+        raise HTTPException(400, "Aktuelles Passwort ist falsch")
+    if len(body.new_password) < 8:
+        raise HTTPException(400, "Neues Passwort muss mindestens 8 Zeichen lang sein")
+    dbmod.execute(
+        "UPDATE users SET password_hash = ?, token_version = token_version + 1"
+        " WHERE id = ?",
+        (auth.hash_password(body.new_password), row["id"]),
+    )
+    audit(row["username"], "password.change", "")
+    # Neue Session für den angemeldeten Client ausstellen
+    token = auth.create_token(user)
+    response.set_cookie(
+        "hg_token", token, httponly=True, samesite="lax",
+        secure=_request_is_secure(request), max_age=auth.TOKEN_TTL,
+    )
+    return {"ok": True, "token": token}

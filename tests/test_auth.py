@@ -1,6 +1,9 @@
+import base64
 import hashlib
+import hmac
 import os
 import stat
+import time
 
 
 def test_admin_login_and_token(env):
@@ -12,6 +15,32 @@ def test_admin_login_and_token(env):
     assert auth.verify_token(token.rstrip("="))["username"] == "admin"
     assert auth.verify_token(token + "x") is None
     assert auth.check_credentials("admin", "falsch") is None
+
+
+def test_token_contains_session_version(env):
+    auth, db = env["auth"], env["db"]
+    user = auth.check_credentials("admin", "test123")
+    token = auth.create_token(user)
+    assert auth.verify_token(token)["token_version"] == 0
+    db.execute("UPDATE users SET token_version = 1 WHERE id = ?", (user["id"],))
+    fresh = auth.create_token(user)
+    assert auth.verify_token(fresh)["token_version"] == 1
+    # Token mit alter Version bleibt signaturtechnisch gültig; require_auth
+    # lehnt ihn aber ab (Versionsvergleich gegen die DB).
+    assert auth.verify_token(token)["token_version"] == 0
+
+
+def test_legacy_token_without_version_still_valid(env):
+    auth = env["auth"]
+    user = auth.check_credentials("admin", "test123")
+    exp = int(time.time()) + 3600
+    payload = f"{user['id']}:{user['username']}:admin:{exp}"
+    sig = hmac.new(auth._get_secret(), payload.encode(), hashlib.sha256).hexdigest()
+    token = base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode()
+    result = auth.verify_token(token)
+    assert result is not None
+    assert result["username"] == "admin"
+    assert result["token_version"] == 0
 
 
 def test_password_hash_roundtrip(env):

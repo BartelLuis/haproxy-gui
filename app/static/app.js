@@ -2154,11 +2154,28 @@
     } catch (e) {
       mfa = { enabled: false };
     }
+    const local = !!(state.user && state.user.local);
     const { close, form } = openModal(
       "Mein Konto",
       `
       <p><b>${esc(state.user ? state.user.username : "")}</b>
          <span class="muted">(${esc(state.user ? state.user.role : "")})</span></p>
+      ${local ? `
+      <h4>Passwort ändern</h4>
+      <div id="pw-area">
+        <div class="row">
+          <label>Aktuelles Passwort
+            <input id="pw-old" type="password" autocomplete="current-password"></label>
+        </div>
+        <div class="row">
+          <label>Neues Passwort (min. 8 Zeichen)
+            <input id="pw-new" type="password" autocomplete="new-password"></label>
+          <label>Neues Passwort (wiederholen)
+            <input id="pw-new2" type="password" autocomplete="new-password"></label>
+        </div>
+        <div class="btn-row"><button type="button" class="btn primary" id="pw-save">Passwort ändern</button></div>
+        <p class="muted">Nach dem Ändern werden alle anderen Sitzungen abgemeldet.</p>
+      </div>` : '<p class="muted">Passwort-Verwaltung über LDAP/Active Directory.</p>'}
       <h4>Zwei-Faktor-Authentifizierung (TOTP)</h4>
       <div id="mfa-area">
         <p>Status: ${mfa.enabled ? '<span class="badge ok">Aktiviert</span>' : '<span class="badge muted">Deaktiviert</span>'}</p>
@@ -2175,6 +2192,31 @@
     );
     form.querySelector('button[type="submit"]').style.display = "none";
     form.onsubmit = (e) => e.preventDefault();
+
+    const pwBtn = $("#pw-save", form);
+    if (pwBtn) {
+      pwBtn.onclick = async () => {
+        const newPassword = $("#pw-new", form).value;
+        if (newPassword !== $("#pw-new2", form).value) {
+          toast("Die neuen Passwörter stimmen nicht überein", "err");
+          return;
+        }
+        pwBtn.disabled = true;
+        try {
+          const res = await api("/api/auth/me/password", "POST", {
+            old_password: $("#pw-old", form).value,
+            new_password: newPassword,
+          });
+          if (res.token) localStorage.setItem("hg_token", res.token);
+          toast("Passwort geändert");
+          close();
+        } catch (e) {
+          toast(e.message, "err");
+        } finally {
+          pwBtn.disabled = false;
+        }
+      };
+    }
 
     const setupBtn = $("#mfa-setup", form);
     if (setupBtn) {
@@ -2230,8 +2272,7 @@
   // ---------------- Login & Init ----------------
   function applyUser(user) {
     state.user = user;
-    $("#user-info").textContent = user ? `${user.username} (${user.role})` : "";
-    $$("nav a[data-admin]").forEach(
+    $("#user-info").textContent = user ? `${user.username} (${user.role})` : "";    $$("nav a[data-admin]").forEach(
       (a) => (a.style.display = user && user.role === "admin" ? "" : "none")
     );
   }
