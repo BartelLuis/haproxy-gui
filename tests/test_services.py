@@ -815,12 +815,94 @@ def test_alerting_ignores_offline_nodes_for_server_alerts(env, cluster, monkeypa
         alertsvc.runtimesvc, "show_stat", lambda n: called.append(n) or [],
     )
     sent = []
-    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message))
+    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message) or [])
 
     alertsvc.save_settings({"enabled": 1, "alert_server_down": 1})
     alertsvc._check_once()
     assert called == []  # Node offline -> Statistik wird gar nicht erst abgefragt
     assert all("Server DOWN" not in m for m in sent)
+
+
+def test_alerting_keeps_down_flag_during_maintenance(env, cluster, monkeypatch):
+    from app.services import alerting as alertsvc
+
+    statuses = {"current": "DOWN"}
+
+    def fake_show_stat(n):
+        return [_server_stat("app_backend", "app1", statuses["current"])]
+
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_info", lambda n: {"Version": "x"})
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_stat", fake_show_stat)
+    sent = []
+    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message) or [])
+    alertsvc.save_settings({"enabled": 1, "alert_server_down": 1})
+
+    alertsvc._check_once()
+    assert len(sent) == 1  # DOWN gemeldet
+
+    statuses["current"] = "MAINT"  # administrativ -> keine Recovery, kein Flag-Reset
+    alertsvc._check_once()
+    assert len(sent) == 1
+
+    statuses["current"] = "DOWN"  # gleiche Störung -> kein zweiter DOWN-Alert
+    alertsvc._check_once()
+    assert len(sent) == 1
+
+    statuses["current"] = "UP"
+    alertsvc._check_once()
+    assert len(sent) == 2 and "wieder UP" in sent[1]
+
+
+def test_alerting_retries_failed_delivery_and_keeps_alerts(env, cluster, monkeypatch):
+    from app.services import alerting as alertsvc
+
+    statuses = {"current": "DOWN"}
+    failures = {"left": 1}
+
+    def fake_show_stat(n):
+        return [_server_stat("app_backend", "app1", statuses["current"])]
+
+    def flaky_send(message):
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            return ["Webhook: Versand fehlgeschlagen"]
+        sent.append(message)
+        return []
+
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_info", lambda n: {"Version": "x"})
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_stat", fake_show_stat)
+    sent = []
+    monkeypatch.setattr(alertsvc, "send", flaky_send)
+    alertsvc.save_settings({"enabled": 1, "alert_server_down": 1})
+
+    alertsvc._check_once()  # Zustellung schlägt fehl -> Alert darf nicht verloren gehen
+    assert sent == []
+    key = "server_down:{}:app_backend/app1".format(cluster["node"]["id"])
+    assert alertsvc._state_get(key).startswith("1P:")
+
+    alertsvc._check_once()  # Zustand unverändert -> Retry liefert den Alert nach
+    assert len(sent) == 1 and "Server DOWN" in sent[0]
+    assert alertsvc._state_get(key) == "1"
+
+
+def test_alerting_batches_simultaneous_server_outages(env, cluster, monkeypatch):
+    from app.services import alerting as alertsvc
+
+    def fake_show_stat(n):
+        return [
+            _server_stat("app_backend", "app1", "DOWN"),
+            _server_stat("app_backend", "app2", "DOWN"),
+        ]
+
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_info", lambda n: {"Version": "x"})
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_stat", fake_show_stat)
+    sent = []
+    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message) or [])
+    alertsvc.save_settings({"enabled": 1, "alert_server_down": 1})
+
+    alertsvc._check_once()
+    assert len(sent) == 1  # eine gebündelte Nachricht statt einer je Server
+    assert "2 Server" in sent[0] and "app1" in sent[0] and "app2" in sent[0]
 
 
 def test_webhook_payload_matches_configured_type(env):
@@ -918,14 +1000,15 @@ def test_ensure_online_after_reload_rolls_back_on_dead_node(env, monkeypatch):
     monkeypatch.setattr(deploysvc, "_verify_online", lambda node, attempts=None: None)
     log = []
     rolled = []
-    error = deploysvc._ensure_online_after_reload(
+    error, safe = deploysvc._ensure_online_after_reload(
         {}, log, lambda: rolled.append(1) or True, was_online=True
     )
     assert rolled == [1]
-    assert error and "Rollback" in error
+    assert error and "durchgeführt" in error
+    assert safe is True
 
     # Rollback schlägt fehl -> entsprechende Rückmeldung
-    error = deploysvc._ensure_online_after_reload(
+    error, safe = deploysvc._ensure_online_after_reload(
         {}, log, lambda: rolled.append(2) or False, was_online=True
     )
     assert "Rollback fehlgeschlagen" in error
@@ -937,8 +1020,27 @@ def test_ensure_online_after_reload_rolls_back_on_dead_node(env, monkeypatch):
     log.clear()
     assert deploysvc._ensure_online_after_reload(
         {}, log, lambda: False, was_online=True
-    ) is None
+    ) == (None, False)
     assert rolled[-1] == 2
+
+
+def test_verify_online_requires_recognizable_haproxy_fields(env, monkeypatch):
+    from app.services import deploy as deploysvc
+
+    calls = {"n": 0}
+
+    def empty_then_valid(node):
+        calls["n"] += 1
+        if calls["n"] < 2:
+            return {}  # Socket antwortet ohne verwertbare Felder
+        return {"Version": "3.0", "Pid": "1"}
+
+    monkeypatch.setattr(deploysvc.runtime, "show_info", empty_then_valid)
+    sleeps = []
+    monkeypatch.setattr(deploysvc.time, "sleep", sleeps.append)
+    assert deploysvc._verify_online({}) == {"Version": "3.0", "Pid": "1"}
+    assert calls["n"] == 2
+    assert sleeps == [2]  # nur zwischen den Versuchen schlafen
 
 
 def test_ensure_online_skips_rollback_when_node_was_offline_before(env, monkeypatch):
@@ -951,7 +1053,7 @@ def test_ensure_online_skips_rollback_when_node_was_offline_before(env, monkeypa
     rolled = []
     assert deploysvc._ensure_online_after_reload(
         {}, log, lambda: rolled.append(1) or True, was_online=False
-    ) is None
+    ) == (None, False)
     assert rolled == []
     assert any("kein Rollback" in line for line in log)
 
@@ -994,3 +1096,25 @@ def test_deploy_diff_endpoint_reports_changes(env, cluster, monkeypatch):
     res = clusters_router.deploy_diff(cid, body, user={"username": "tester"})
     assert res["results"][0]["changed"] is None
     assert res["results"][0]["error"]
+
+
+def test_mfa_setup_rejected_while_mfa_is_enabled(env, monkeypatch):
+    """start_setup würde aktives MFA sofort deaktivieren -> muss abgelehnt werden."""
+    from fastapi import HTTPException
+
+    from app.routers import users as users_router
+    from app.services import totp as totpsvc
+
+    db = env["db"]
+    totpsvc._ensure_column()  # Spalten existieren erst nach dem ersten Aufruf
+    uid = db.one("SELECT id FROM users WHERE username = 'admin'")["id"]
+    monkeypatch.setattr(totpsvc, "is_enabled", lambda user_id: True)
+    with pytest.raises(HTTPException) as exc:
+        users_router.mfa_setup(
+            user={"id": uid, "username": "admin", "role": "admin"}
+        )
+    assert exc.value.status_code == 400
+    assert "bereits aktiviert" in exc.value.detail
+    # Kein Secret-Reset: TOTP bleibt unangetastet
+    row = db.one("SELECT totp_enabled, totp_secret FROM users WHERE id = ?", (uid,))
+    assert row["totp_enabled"] == 0 and not row["totp_secret"]

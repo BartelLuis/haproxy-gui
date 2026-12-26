@@ -328,7 +328,11 @@ def deploy_cluster(cid: int, body: DeployIn, user=Depends(auth.require_auth)):
     for r in results:
         item = dict(r)
         if not item.get("ok"):
-            item["error"] = "Deployment fehlgeschlagen"
+            # Selbst formulierte Meldungen (z. B. Rollback-Ergebnisse) enthalten
+            # keine Node-/SSH-Interna und dürfen die Ursache nicht verschleiern.
+            if not item.get("safe_error"):
+                item["error"] = "Deployment fehlgeschlagen"
             item["log"] = []
+        item.pop("safe_error", None)
         safe_results.append(item)
     return {"results": safe_results}

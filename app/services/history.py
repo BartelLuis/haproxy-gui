@@ -27,8 +27,14 @@ def _sample_rows(node, rows):
         item_type = r.get("type_name")
         if item_type not in ("frontend", "server"):
             continue
-        # Frontends liefern req_rate (Anfragen/s), Server rate (Sessions/s)
-        rate = _to_int(r.get("req_rate") if item_type == "frontend" else r.get("rate"))
+        # HTTP-Frontends liefern req_rate (Anfragen/s), TCP-Frontends und
+        # Server rate (Sessions/s). Fehlt req_rate, greift rate als Fallback –
+        # eine echte HTTP-Rate von 0 wird nicht durch den Fallback ersetzt.
+        if item_type == "frontend":
+            raw_rate = str(r.get("req_rate") or "").strip()
+            rate = _to_int(raw_rate) if raw_rate else _to_int(r.get("rate"))
+        else:
+            rate = _to_int(r.get("rate"))
         data.append(
             (
                 node["id"], item_type, r.get("pxname", ""),

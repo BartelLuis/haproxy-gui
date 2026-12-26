@@ -5,6 +5,8 @@ import os
 import stat
 import time
 
+import pytest
+
 
 def test_admin_login_and_token(env):
     auth = env["auth"]
@@ -53,6 +55,62 @@ def test_login_token_freezes_version_at_credential_check(env):
     relogin = auth.check_credentials("admin", "anders12345")
     assert relogin["token_version"] == 1
     assert auth.verify_token(auth.create_token(relogin))["token_version"] == 1
+
+
+def test_password_change_rate_limit(env):
+    """Brute-Force auf das alte Passwort wird auch mit gestohlener Session gedrosselt."""
+    from fastapi import HTTPException, Response
+
+    import app.routers.auth_routes as auth_routes
+
+    auth, db = env["auth"], env["db"]
+    db.execute(
+        "INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'viewer')",
+        ("ratelimit_user", auth.hash_password("pw12345")),
+    )
+    uid = db.one("SELECT id FROM users WHERE username = 'ratelimit_user'")["id"]
+    body = auth_routes.PasswordChangeIn(old_password="falsch", new_password="neues-passwort-42")
+    user = {"id": uid, "username": "ratelimit_user", "role": "viewer"}
+
+    statuses = []
+    for _ in range(6):
+        try:
+            auth_routes.change_password(body, request=None, response=Response(), user=user)
+            statuses.append(200)
+        except HTTPException as exc:
+            statuses.append(exc.status_code)
+
+    assert statuses == [400, 400, 400, 400, 400, 429]
+
+
+def test_password_change_rejects_concurrent_modification(env, monkeypatch):
+    """Optimistic Locking: Wurde die Zeile nach der Prüfung verändert (paralleler
+    Passwortwechsel), darf dieser Request nicht mehr schreiben."""
+    from fastapi import HTTPException, Response
+
+    import app.routers.auth_routes as auth_routes
+
+    auth, db = env["auth"], env["db"]
+    uid = db.one("SELECT id FROM users WHERE username = 'admin'")["id"]
+    original_verify = auth.verify_password
+
+    def bump_then_verify(password, stored):
+        db.execute(
+            "UPDATE users SET token_version = token_version + 1 WHERE id = ?", (uid,)
+        )
+        return original_verify(password, stored)
+
+    monkeypatch.setattr(auth, "verify_password", bump_then_verify)
+    monkeypatch.setattr(auth_routes, "_request_is_secure", lambda request: False)
+
+    with pytest.raises(HTTPException) as exc:
+        auth_routes.change_password(
+            auth_routes.PasswordChangeIn(old_password="test123", new_password="neues-passwort-42"),
+            request=None,
+            response=Response(),
+            user={"id": uid, "username": "admin", "role": "admin"},
+        )
+    assert exc.value.status_code == 409
 
 
 def test_legacy_token_without_version_still_valid(env):

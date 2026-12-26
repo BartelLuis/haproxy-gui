@@ -16,6 +16,36 @@ from . import validate as v
 logger = logging.getLogger(__name__)
 
 MASTER_PID = "/run/haproxy/master.pid"
+# Kurze Beruhigungsphase nach SIGUSR2: der neue Worker braucht einen Moment,
+# damit ein Health-Check nicht den noch drainenden alten Worker als Erfolg meldet.
+RELOAD_SETTLE_SECONDS = float(os.environ.get("DEPLOY_RELOAD_SETTLE", "2"))
+
+
+def _local_master_running():
+    """True, wenn der eingebettete HAProxy-Master (PID-Datei) noch lebt."""
+    try:
+        with open(MASTER_PID) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _start_local_haproxy(path, log):
+    """Startet den eingebetteten HAProxy neu (wie der Entry-Point)."""
+    log_dir = os.path.join(dbmod.DATA_DIR, "haproxy")
+    os.makedirs(log_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(MASTER_PID), exist_ok=True)
+    log_path = os.path.join(log_dir, "haproxy.log")
+    with open(log_path, "ab") as sink:
+        proc = subprocess.Popen(
+            ["haproxy", "-W", "-f", path, "-p", MASTER_PID],
+            stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    log.append(f"Eingebetteten HAProxy neu gestartet (PID {proc.pid})")
+    return proc.poll() is None
 
 
 def fetch_live_config(node):
@@ -106,6 +136,9 @@ def _local(argv, timeout=60):
 
 def reload_node(node):
     if node.get("is_local"):
+        # Ohne laufenden Master bewirkt SIGUSR2 nichts -> explizit melden
+        if not _local_master_running():
+            return False, "Eingebetteter HAProxy-Master läuft nicht"
         with open(MASTER_PID) as f:
             pid = int(f.read().strip())
         os.kill(pid, signal.SIGUSR2)
@@ -130,12 +163,19 @@ def _rollback_local(path, node, log):
         return False
     try:
         shutil.copy2(backup, path)
-        success, message = reload_node(node)
-        log.append("Vorherige Config wiederhergestellt; " + message)
-        return success
     except OSError:
         log.append("Rollback fehlgeschlagen")
         return False
+    if not _local_master_running():
+        # Master fehlt (z. B. nach Absturz): Neustart mit wiederhergestellter Config
+        try:
+            return _start_local_haproxy(path, log)
+        except OSError:
+            log.append("Rollback ausgeführt, Neustart des HAProxy fehlgeschlagen")
+            return False
+    success, message = reload_node(node)
+    log.append("Vorherige Config wiederhergestellt; " + message)
+    return success
 
 
 def _rollback_remote(node, path, log):
@@ -154,11 +194,20 @@ def _rollback_remote(node, path, log):
 
 
 def _verify_online(node, attempts=5, delay=2):
-    """Wartet kurz auf eine Antwort des Runtime-Sockets; None bei Timeout."""
-    for _ in range(attempts):
+    """Wartet auf eine gültige Runtime-Antwort.
+
+    Antwortet der Socket mit keinen erkennbaren HAProxy-Feldern (z. B. leere
+    Antwort beim Schließen), gilt das als Fehlschlag und wird erneut versucht.
+    Geschlafen wird nur zwischen den Versuchen, nie nach dem letzten.
+    """
+    for attempt in range(attempts):
         try:
-            return runtime.show_info(node)
+            info = runtime.show_info(node)
         except Exception:
+            info = None
+        if isinstance(info, dict) and (info.get("Version") or info.get("Pid")):
+            return info
+        if attempt + 1 < attempts:
             time.sleep(delay)
     return None
 
@@ -170,35 +219,40 @@ def _ensure_online_after_reload(node, log, rollback, was_online):
     nach dem Reload nicht mehr, wird die vorherige Config automatisch
     wiederhergestellt (Auto-Rollback). War er auch vorher nicht erreichbar,
     kann der Reload selbst nicht die Ursache sein – dann wird wie bisher nur
-    protokolliert. Rückgabe: None oder Fehlermeldung.
+    protokolliert und nicht wiederholt getestet.
+    Rückgabe: (Fehlermeldung oder None, safe_error). Sichere Meldungen sind
+    selbst formulierte Texte ohne Node-/SSH-Interna und dürfen unverändert
+    an Aufrufer und UI durchgereicht werden.
     """
-    info = _verify_online(node)
+    info = _verify_online(
+        node, attempts=5 if was_online else 1
+    )
     if info is not None:
         log.append(
             f"Node online – HAProxy {info.get('Version', '?')}, "
             f"Uptime {info.get('Uptime', '?')}"
         )
-        return None
+        return None, False
     if not was_online:
         log.append(
             "Runtime-Check fehlgeschlagen (Socket war vor dem Deploy"
             " ebenfalls nicht erreichbar – kein Rollback)"
         )
-        return None
+        return None, False
     log.append("Node nach dem Reload nicht erreichbar – automatischer Rollback")
     if not rollback():
         return (
             "Node nach dem Deploy nicht erreichbar und Rollback fehlgeschlagen"
-            " – bitte manuell prüfen"
+            " – bitte manuell prüfen", True,
         )
     if _verify_online(node):
         return (
             "Node nach dem Deploy nicht erreichbar – automatischer Rollback auf"
-            " die vorherige Config wurde ausgeführt"
+            " die vorherige Config wurde durchgeführt", True,
         )
     return (
-        "Rollback auf die vorherige Config ausgeführt, Node bleibt aber"
-        " unerreichbar (Netzwerk-/Reload-Problem?)"
+        "Rollback auf die vorherige Config durchgeführt, Node bleibt aber"
+        " unerreichbar (Netzwerk-/Reload-Problem?) – bitte manuell prüfen", True,
     )
 
 
@@ -206,13 +260,16 @@ def deploy_node(cluster, node, validate_only=False, content=None,
                 user="system", note=""):
     log = []
 
-    def fail(msg):
+    def fail(msg, safe=False):
         if not validate_only:
             try:
                 alerting.notify_deploy_failure(cluster, node, msg)
             except Exception:
                 pass
-        return {"node": node["name"], "ok": False, "error": msg, "log": log}
+        return {
+            "node": node["name"], "ok": False, "error": msg,
+            "safe_error": safe, "log": log,
+        }
 
     def ok():
         if not validate_only:
@@ -271,7 +328,9 @@ def deploy_node(cluster, node, validate_only=False, content=None,
                 log.append((out + err).strip())
             if rc != 0:
                 os.remove(new_path)
-                return fail("Validierung fehlgeschlagen – alte Config bleibt aktiv")
+                return fail(
+                    "Validierung fehlgeschlagen – alte Config bleibt aktiv", safe=True
+                )
             log.append("haproxy -c: Konfiguration valide")
             if validate_only:
                 os.remove(new_path)
@@ -284,11 +343,15 @@ def deploy_node(cluster, node, validate_only=False, content=None,
             if not success:
                 _rollback_local(path, node, log)
                 return fail("Reload fehlgeschlagen: " + msg)
-            error = _ensure_online_after_reload(
+            if RELOAD_SETTLE_SECONDS:
+                # SIGUSR2 ist asynchron: kurze Phase, damit der neue Worker
+                # Fehler zeigen kann, bevor der Health-Check antwortet.
+                time.sleep(RELOAD_SETTLE_SECONDS)
+            error, safe = _ensure_online_after_reload(
                 node, log, lambda: _rollback_local(path, node, log), was_online
             )
             if error:
-                return fail(error)
+                return fail(error, safe=safe)
         else:
             sshclient.ssh_write(node, new_path, cfg.encode())
             log.append(f"Konfiguration nach {new_path} hochgeladen")
@@ -298,7 +361,8 @@ def deploy_node(cluster, node, validate_only=False, content=None,
             if rc != 0:
                 sshclient.run_ssh(node, f"rm -f {q_new}")
                 return fail(
-                    "Validierung auf dem Node fehlgeschlagen – alte Config bleibt aktiv"
+                    "Validierung auf dem Node fehlgeschlagen – alte Config bleibt aktiv",
+                    safe=True,
                 )
             log.append("haproxy -c: Konfiguration valide")
             if validate_only:
@@ -321,11 +385,11 @@ def deploy_node(cluster, node, validate_only=False, content=None,
             if not success:
                 _rollback_remote(node, path, log)
                 return fail("Reload fehlgeschlagen: " + msg)
-            error = _ensure_online_after_reload(
+            error, safe = _ensure_online_after_reload(
                 node, log, lambda: _rollback_remote(node, path, log), was_online
             )
             if error:
-                return fail(error)
+                return fail(error, safe=safe)
 
         return ok()
     except Exception:

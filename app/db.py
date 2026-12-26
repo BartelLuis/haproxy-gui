@@ -195,6 +195,7 @@ CREATE TABLE IF NOT EXISTS stats_samples (
     bout INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_stats_samples_node_ts ON stats_samples(node_id, ts);
+CREATE INDEX IF NOT EXISTS idx_stats_samples_ts ON stats_samples(ts);
 """
 
 

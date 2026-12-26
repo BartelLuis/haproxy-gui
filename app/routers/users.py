@@ -142,6 +142,10 @@ def mfa_status(user=Depends(auth.require_self)):
 def mfa_setup(user=Depends(auth.require_self)):
     if user["id"] <= 0:
         raise HTTPException(400, "MFA nur für lokale Benutzer")
+    # start_setup würde ein bereits aktiviertes MFA sofort deaktivieren –
+    # deshalb vorher per Code über die Disable-Route abschalten.
+    if totpsvc.is_enabled(user["id"]):
+        raise HTTPException(400, "MFA ist bereits aktiviert – zuerst per Code deaktivieren")
     secret = totpsvc.start_setup(user["id"])
     uri = totpsvc.provisioning_uri(user["username"], secret)
     return {

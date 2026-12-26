@@ -43,6 +43,8 @@ def get_settings():
         data = dict(DEFAULTS)
         data.update(row)
         data["smtp_pass"] = auth.decrypt_secret(data.get("smtp_pass") or "")
+        # Webhook-URLs können Credentials enthalten (z. B. Telegram-Bot-Token)
+        data["webhook_url"] = auth.decrypt_secret(data.get("webhook_url") or "")
         return data
     return dict(DEFAULTS)
 
@@ -75,6 +77,8 @@ def save_settings(data):
     if data["smtp_pass"]:
         data["smtp_pass"] = auth.encrypt_secret(data["smtp_pass"])
     data["webhook_url"] = clean_webhook_url(data.get("webhook_url", ""))
+    if data["webhook_url"]:
+        data["webhook_url"] = auth.encrypt_secret(data["webhook_url"])
     data["webhook_type"], data["webhook_channel"] = _clean_webhook_settings(data)
     dbmod.execute(
         "INSERT INTO alert_settings (id, enabled, webhook_url, webhook_type,"
@@ -187,6 +191,41 @@ def notify_deploy_failure(cluster, node, message):
             pass
 
 
+# Zustandscodes je Alert-Key:
+#   "1"            = DOWN/offline erkannt und erfolgreich gemeldet
+#   "0"            = UP/online, kein offener Alert
+#   "1P:<Nachricht>" / "0P:<Nachricht>" = Zustand erkannt, Zustellung steht aus
+def _state_is_down(state):
+    return state == "1" or (state or "").startswith("1P:")
+
+
+def _deliver(key, down, message, enabled):
+    """Zustand erst nach mindestens einer erfolgreichen Zustellung ändern.
+
+    Schlägt der Versand fehl, wird die Nachricht im Zustand hinterlegt und im
+    nächsten Prüflauf erneut versucht – der Alert geht so nicht verloren.
+    """
+    if not enabled:
+        _state_set(key, "1" if down else "0")
+        return
+    if not send(message):
+        _state_set(key, "1" if down else "0")
+    else:
+        _state_set(key, ("1P:" if down else "0P:") + message)
+
+
+def _retry_pending(key, down_now, enabled):
+    """Nimmt ausstehende Zustellungen wieder auf, wenn der Zustand noch passt."""
+    state = _state_get(key) or ""
+    if not enabled or not state.startswith(("1P:", "0P:")):
+        return False
+    if state.startswith("1P:") == down_now:
+        if not send(state[3:]):
+            _state_set(key, "1" if down_now else "0")
+            return True
+    return False
+
+
 def _probe(node):
     try:
         runtimesvc.show_info(node)
@@ -203,34 +242,67 @@ def _stat_rows(node):
         return []
 
 
+def _deliver_batch(events, down):
+    """Liefert alle Ereignisse eines Zyklus gebündelt (Minimierung der Sends
+    bei Backend-weiten Ausfällen). Pro Schlüssel wird der Zustand erst nach
+    erfolgreicher Zustellung übernommen; Einzelnachrichten gehen in Retry."""
+    if not events:
+        return
+    header = "🔴 Server DOWN:" if down else "✅ Server wieder UP:"
+    if len(events) == 1:
+        _deliver(events[0][0], down, f"{header} {events[0][1]}", True)
+        return
+    message = (
+        f"{header} {len(events)} Server\n"
+        + "\n".join("• " + text for _, text in events)
+    )
+    if not send(message):
+        for key, _ in events:
+            _state_set(key, "1" if down else "0")
+    else:
+        for key, text in events:
+            _state_set(key, ("1P:" if down else "0P:") + f"{header} {text}")
+
+
+def _server_event(r, node):
+    status = str(r.get("status") or "").strip() or "?"
+    check = r.get("check_status") or "-"
+    if status.upper().startswith("DOWN"):
+        return (
+            f"{r['pxname']}/{r['svname']} auf {node['cluster_name']}/{node['name']}"
+            f" (Status: {status}, Check: {check})"
+        )
+    return (
+        f"{r['pxname']}/{r['svname']} auf {node['cluster_name']}/{node['name']}"
+    )
+
+
 def _check_servers(online_nodes):
-    """Meldet DOWN-/UP-Übergänge einzelner Backend-Server."""
+    """Meldet DOWN-/UP-Übergänge einzelner Backend-Server.
+
+    Administrative Zustände (MAINT/DRAIN) heben ein DOWN-Flag nicht auf und
+    lösen auch keine Wiederherstellungsmeldung aus; nur UP schließt eine
+    erkannte Störung ab. Das verhindert doppelte DOWN-Alerts für dieselbe
+    ungebrochene Störung.
+    """
     if not online_nodes:
         return
     with ThreadPoolExecutor(max_workers=8) as pool:
         stats = list(pool.map(_stat_rows, online_nodes))
+    downs, recoveries = [], []
     for node, rows in zip(online_nodes, stats):
         for r in rows:
             status = str(r.get("status") or "").strip().upper()
             head = status.split(None, 1)[0].split("(", 1)[0] if status else ""
             key = f"server_down:{node['id']}:{r['pxname']}/{r['svname']}"
-            is_down = head == "DOWN"
-            was_down = _state_get(key) == "1"
-            if is_down and not was_down:
-                _state_set(key, "1")
-                send(
-                    f"🔴 Server DOWN: {node['cluster_name']}/{node['name']} – "
-                    f"{r['pxname']}/{r['svname']}"
-                    f" (Status: {r.get('status') or '?'},"
-                    f" Check: {r.get('check_status') or '-'})"
-                )
-            elif not is_down and was_down:
-                _state_set(key, "0")
-                if head == "UP":
-                    send(
-                        f"✅ Server wieder UP: {node['cluster_name']}/{node['name']}"
-                        f" – {r['pxname']}/{r['svname']}"
-                    )
+            was_down = _state_is_down(_state_get(key))
+            _retry_pending(key, head == "DOWN", True)
+            if head == "DOWN" and not was_down:
+                downs.append((key, _server_event(r, node)))
+            elif head == "UP" and was_down:
+                recoveries.append((key, _server_event(r, node)))
+    _deliver_batch(downs, down=True)
+    _deliver_batch(recoveries, down=False)
 
 
 def _check_once():
@@ -245,24 +317,32 @@ def _check_once():
     if nodes:
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(_probe, nodes))
+        node_alerts = int(bool(st.get("alert_node_down")))
         for node, (ok, err) in zip(nodes, results):
             if ok:
                 online_nodes.append(node)
             key = f"node_down:{node['id']}"
-            was_down = _state_get(key) == "1"
+            state = _state_get(key) or ""
+            was_down = _state_is_down(state)
+            _retry_pending(key, not ok, node_alerts)
             if not ok and not was_down:
-                _state_set(key, "1")
-                if st.get("alert_node_down"):
-                    send(
-                        f"🔴 Node OFFLINE: {node['cluster_name']}/{node['name']}"
-                        f" ({node['host']})\n{err[:300]}"
-                    )
+                _deliver(
+                    key, True,
+                    f"🔴 Node OFFLINE: {node['cluster_name']}/{node['name']}"
+                    f" ({node['host']})\n{err[:300]}",
+                    node_alerts,
+                )
             elif ok and was_down:
-                _state_set(key, "0")
-                if st.get("alert_node_down"):
-                    send(
-                        f"✅ Node wieder ONLINE: {node['cluster_name']}/{node['name']}"
-                    )
+                note = (
+                    "\n(Hinweis: die DOWN-Benachrichtigung konnte zuvor"
+                    " nicht zugestellt werden)"
+                    if state.startswith("1P:") else ""
+                )
+                _deliver(
+                    key, False,
+                    f"✅ Node wieder ONLINE: {node['cluster_name']}/{node['name']}{note}",
+                    node_alerts,
+                )
     if st.get("alert_server_down"):
         _check_servers(online_nodes)
     if st.get("alert_cert_expiry"):

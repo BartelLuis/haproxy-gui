@@ -162,16 +162,31 @@ def change_password(
     row = dbmod.one("SELECT * FROM users WHERE id = ?", (user["id"],))
     if not row:
         raise HTTPException(401, "Sitzung ist ungültig")
+    # Brute-Force auf das alte Passwort auch mit gestohlener Session verhindern
+    # (eigenes Limit, unabhängig vom Login-Rate-Limit).
+    rate_key = f"pwchange|{row['username']}"
+    if not auth.login_rate_check(rate_key):
+        audit(row["username"], "password.change_locked", "")
+        raise HTTPException(429, "Zu viele Fehlversuche – bitte kurz warten")
     if not auth.verify_password(body.old_password, row["password_hash"]):
+        auth.login_failed(rate_key)
         audit(row["username"], "password.change_failed", "")
         raise HTTPException(400, "Aktuelles Passwort ist falsch")
     if len(body.new_password) < 8:
         raise HTTPException(400, "Neues Passwort muss mindestens 8 Zeichen lang sein")
-    dbmod.execute(
+    # Bedingtes Update (optimistic locking): nur wenn die Version seit der
+    # Prüfung unverändert ist, darf dieser Request schreiben. Parallele
+    # Passwortwechsel können sich sonst gegenseitig überschreiben.
+    conn = dbmod.get_db()
+    cur = conn.execute(
         "UPDATE users SET password_hash = ?, token_version = token_version + 1"
-        " WHERE id = ?",
-        (auth.hash_password(body.new_password), row["id"]),
+        " WHERE id = ? AND token_version = ?",
+        (auth.hash_password(body.new_password), row["id"], row["token_version"]),
     )
+    conn.commit()
+    if cur.rowcount != 1:
+        raise HTTPException(409, "Passwort wurde zwischenzeitlich geändert – bitte neu anmelden")
+    auth.login_succeeded(rate_key)
     audit(row["username"], "password.change", "")
     # Neue Session mit der Version aus dem eigenen Update ausstellen. Der Client
     # hat das NEUE Passwort bewiesen, daher ist die aktuelle Version hier das

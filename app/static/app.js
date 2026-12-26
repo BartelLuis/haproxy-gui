@@ -1543,13 +1543,6 @@
     </div>`;
   }
 
-  function deltaSeries(series, field) {
-    return series.map((r, i) => {
-      const prev = i ? series[i - 1][field] : null;
-      return { t: r.bucket, v: prev == null ? 0 : Math.max(0, r[field] - prev) };
-    });
-  }
-
   App.showHistory = async function (nodeId, nodeName) {
     const { close, form } = openModal(
       `Statistik-Verlauf: ${nodeName}`, '<div class="loading">Lade…</div>', "Schließen"
@@ -1567,47 +1560,67 @@
         <label>Objekt<select id="hist-item"></select></label>
       </div>
       <div id="hist-charts"><div class="loading">Lade…</div></div>
-      <p class="muted">Auflösung: 1 Punkt pro Minute. Kumulative Zähler (5xx, Traffic)
-        werden als Änderung pro Minute dargestellt. Die Aufzeichnung beginnt mit der
-        nächsten Stichprobe (Standard: alle 30&nbsp;Sekunden, Aufbewahrung 48&nbsp;Stunden).</p>`;
-    const itemKey = (r) =>
-      r.item_type === "frontend" ? `frontend:${r.pxname}` : `server:${r.pxname}/${r.svname}`;
-    const itemColor = (key) => (key.startsWith("frontend:") ? "var(--accent)" : "var(--ok)");
-    let cached = [];
-    const render = () => {
-      const key = $("#hist-item", form).value;
-      const series = cached.filter((r) => itemKey(r) === key);
-      const binD = deltaSeries(series, "bin");
-      const boutD = deltaSeries(series, "bout");
+      <p class="muted">Auflösung: 1 Punkt pro Minute. 5xx und Traffic sind bereits
+        als reset-sichere Zuwächse pro Minute aufbereitet; Sample-Lücken werden
+        gleichmäßig verteilt, statt falsche Spitzen zu erzeugen.</p>`;
+    const itemValue = (r) =>
+      `${r.item_type}|${r.pxname}|${r.svname || ""}`;
+    const itemLabel = (r) =>
+      r.item_type === "frontend" ? r.pxname : `${r.pxname}/${r.svname}`;
+    const itemColor = (value) =>
+      value.startsWith("frontend|") ? "var(--accent)" : "var(--ok)";
+    let selectedItem = "";
+    const loadItems = async () => {
+      const res = await api(`/api/stats/nodes/${nodeId}/history?minutes=1440`);
+      if (!res.ok) throw new Error("Verlauf nicht verfügbar");
+      const items = res.items || [];
+      $("#hist-item", form).innerHTML = items.length
+        ? items.map((r) =>
+            `<option value="${esc(itemValue(r))}" ${itemValue(r) === selectedItem ? "selected" : ""}>${esc(itemLabel(r))}</option>`
+          ).join("")
+        : '<option value="">(noch keine Daten)</option>';
+      if (!items.length) {
+        $("#hist-charts", form).innerHTML =
+          '<div class="muted">Noch keine Stichproben gespeichert – der Verlauf füllt sich automatisch.</div>';
+        return false;
+      }
+      if (!selectedItem) selectedItem = itemValue(items[0]);
+      return true;
+    };
+    const loadSeries = async () => {
+      const [item_type, pxname, svname] = selectedItem.split("|");
+      const res = await api(
+        `/api/stats/nodes/${nodeId}/history?minutes=${$("#hist-minutes", form).value}` +
+          `&item_type=${encodeURIComponent(item_type)}&pxname=${encodeURIComponent(pxname)}` +
+          `&svname=${encodeURIComponent(svname)}`
+      );
+      if (!res.ok) throw new Error("Verlauf nicht verfügbar");
+      const series = res.series || [];
+      const color = itemColor(selectedItem);
       $("#hist-charts", form).innerHTML =
-        historyChart(series.map((r) => ({ t: r.bucket, v: r.rate })), "Anfragen/Sessions pro Sekunde", itemColor(key)) +
-        historyChart(series.map((r) => ({ t: r.bucket, v: r.scur })), "Aktive Sessions (scur)", itemColor(key)) +
-        historyChart(deltaSeries(series, "hrsp_5xx"), "5xx-Antworten pro Minute", "var(--err)") +
+        historyChart(series.map((r) => ({ t: r.ts, v: r.rate })), "Anfragen/Sessions pro Sekunde", color) +
+        historyChart(series.map((r) => ({ t: r.ts, v: r.scur })), "Aktive Sessions (scur, Durchschnitt)", color) +
+        historyChart(series.map((r) => ({ t: r.ts, v: r.hrsp_5xx })), "5xx-Antworten pro Minute", "var(--err)") +
         historyChart(
-          boutD.map((p, i) => ({ t: p.t, v: (p.v + binD[i].v) / 1048576 })),
-          "Traffic MB/min (in + out)", itemColor(key)
+          series.map((r) => ({ t: r.ts, v: (r.traffic || 0) / 1048576 })),
+          "Traffic MB/min (in + out)", color
         );
     };
-    const load = async () => {
+    const refresh = async () => {
       try {
-        const res = await api(
-          `/api/stats/nodes/${nodeId}/history?minutes=${$("#hist-minutes", form).value}`
-        );
-        cached = res.series || [];
-        const keys = [...new Set(cached.map(itemKey))];
-        $("#hist-item", form).innerHTML = keys.length
-          ? keys.map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("")
-          : '<option value="">(noch keine Daten)</option>';
-        if (keys.length) render();
-        else $("#hist-charts", form).innerHTML =
-          '<div class="muted">Noch keine Stichproben gespeichert – der Verlauf füllt sich automatisch.</div>';
+        if (await loadItems()) await loadSeries();
       } catch (e) {
         $("#hist-charts", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
       }
     };
-    $("#hist-minutes", form).onchange = load;
-    $("#hist-item", form).onchange = render;
-    await load();
+    $("#hist-minutes", form).onchange = refresh;
+    $("#hist-item", form).onchange = () => {
+      selectedItem = $("#hist-item", form).value;
+      loadSeries().catch((e) => {
+        $("#hist-charts", form).innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
+      });
+    };
+    await refresh();
   };
 
   // ---------------- Versionen ----------------
@@ -2441,7 +2454,7 @@
           return;
         }
         localStorage.setItem("hg_token", res.token);
-        applyUser({ username: res.username, role: res.role });
+        applyUser({ username: res.username, role: res.role, local: res.local });
         showApp();
         router();
       } catch (err) {

@@ -156,9 +156,96 @@ def list_maps(nid: int):
         return {"ok": False, "error": "Interner Fehler", "maps": []}
 
 
+FMT_MIN = "%Y-%m-%d %H:%M"
+
+
+def _bucket(buckets, key):
+    return buckets.setdefault(
+        key, {"scur_sum": 0, "scur_n": 0, "rate_sum": 0, "rate_n": 0,
+              "hrsp_5xx": 0, "traffic": 0},
+    )
+
+
+def _covered_minute_keys(prev_key, cur_key):
+    """Minutenschlüssel (exklusive Startminute, inklusive Zielminute)."""
+    start = datetime.strptime(prev_key, FMT_MIN)
+    end = datetime.strptime(cur_key, FMT_MIN)
+    keys = []
+    while start < end:
+        start += timedelta(minutes=1)
+        keys.append(start.strftime(FMT_MIN))
+    return keys
+
+
+def _distribute(buckets, keys, amount, field):
+    """Verteilt ein Delta gleichmäßig auf die überstrichenen Minuten –
+    so erzeugen Sample-Lücken (Node offline) keine falschen Spitzen."""
+    if amount <= 0:
+        return
+    share, rest = divmod(amount, len(keys))
+    for i, key in enumerate(keys):
+        _bucket(buckets, key)[field] += share + (1 if i < rest else 0)
+
+
+def _counter_delta(prev_value, cur_value):
+    """Reset-bewusster Zuwachs: nach einem Neustart beginnt der Zähler bei 0,
+    der Zuwachs entspricht dann dem aktuellen Stand."""
+    return cur_value if cur_value < prev_value else cur_value - prev_value
+
+
+def _minute_series(rows):
+    """Aggregiert Roh-Samples pro Minute. Kumulative Zähler (5xx, Bytes)
+    werden vorher in reset-sichere Deltas umgerechnet und lückenbewusst auf
+    die betroffenen Minuten verteilt; scur/rate werden gemittelt."""
+    buckets = {}
+    prev = None
+    for r in rows:
+        key = str(r["ts"])[:16]
+        if prev is not None:
+            p_key, p = prev
+            spread = _covered_minute_keys(p_key, key) or [key]
+            _distribute(
+                buckets, spread,
+                _counter_delta(int(p["hrsp_5xx"] or 0), int(r["hrsp_5xx"] or 0)),
+                "hrsp_5xx",
+            )
+            _distribute(
+                buckets, spread,
+                _counter_delta(int(p["bin"] or 0), int(r["bin"] or 0))
+                + _counter_delta(int(p["bout"] or 0), int(r["bout"] or 0)),
+                "traffic",
+            )
+        prev = (key, r)
+        b = _bucket(buckets, key)
+        b["scur_sum"] += int(r["scur"] or 0)
+        b["scur_n"] += 1
+        b["rate_sum"] += int(r["rate"] or 0)
+        b["rate_n"] += 1
+    series = []
+    for key in sorted(buckets):
+        b = buckets[key]
+        series.append({
+            "ts": key,
+            "scur": round(b["scur_sum"] / max(1, b["scur_n"])),
+            "rate": round(b["rate_sum"] / max(1, b["rate_n"])),
+            "hrsp_5xx": b["hrsp_5xx"],
+            "traffic": b["traffic"],
+        })
+    return series
+
+
 @router.get("/stats/nodes/{nid}/history")
-def node_history(nid: int, minutes: int = 60):
-    """Aggregierte Statistik-Historie eines Nodes (1-Minuten-Buckets)."""
+def node_history(
+    nid: int, minutes: int = 60,
+    item_type: str = "", pxname: str = "", svname: str = "",
+):
+    """Statistik-Historie eines Nodes.
+
+    Ohne item_type/pxname: Liste der verfügbaren Objekte (für die Auswahl in
+    der UI). Mit Objekt-Filter: pro Minute aggregierte Serie eines Objekts;
+    kumulative Zähler sind bereits als reset-sichere Deltas je Minute
+    aufbereitet (Felder hrsp_5xx / traffic).
+    """
     node = dbmod.one("SELECT * FROM nodes WHERE id = ?", (nid,))
     if not node:
         raise HTTPException(404, "Node nicht gefunden")
@@ -166,15 +253,21 @@ def node_history(nid: int, minutes: int = 60):
     cutoff = (
         datetime.now(timezone.utc) - timedelta(minutes=minutes)
     ).strftime("%Y-%m-%d %H:%M:%S")
+    if not (item_type and pxname):
+        items = dbmod.q(
+            "SELECT DISTINCT item_type, pxname, svname FROM stats_samples"
+            " WHERE node_id = ? AND ts >= ?"
+            " ORDER BY item_type, pxname, svname",
+            (nid, cutoff),
+        )
+        return {"ok": True, "minutes": minutes, "items": items}
     rows = dbmod.q(
-        "SELECT strftime('%Y-%m-%d %H:%M', ts) AS bucket, item_type, pxname, svname,"
-        " CAST(AVG(scur) AS INTEGER) AS scur, CAST(AVG(rate) AS INTEGER) AS rate,"
-        " MAX(hrsp_5xx) AS hrsp_5xx, MAX(bin) AS bin, MAX(bout) AS bout"
-        " FROM stats_samples WHERE node_id = ? AND ts >= ?"
-        " GROUP BY bucket, item_type, pxname, svname ORDER BY bucket",
-        (nid, cutoff),
+        "SELECT ts, scur, rate, hrsp_5xx, bin, bout FROM stats_samples"
+        " WHERE node_id = ? AND ts >= ? AND item_type = ? AND pxname = ?"
+        " AND svname = ? ORDER BY ts",
+        (nid, cutoff, item_type, pxname, svname),
     )
-    return {"ok": True, "minutes": minutes, "series": rows}
+    return {"ok": True, "minutes": minutes, "series": _minute_series(rows)}
 
 
 @router.get("/stats/nodes/{nid}/maps/{map_id}/entries")
