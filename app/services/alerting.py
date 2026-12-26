@@ -21,6 +21,7 @@ DEFAULTS = {
     "smtp_from": "",
     "smtp_to": "",
     "alert_node_down": 1,
+    "alert_server_down": 1,
     "alert_cert_expiry": 1,
     "alert_deploy_fail": 1,
 }
@@ -50,13 +51,14 @@ def save_settings(data):
     dbmod.execute(
         "INSERT INTO alert_settings (id, enabled, webhook_url, smtp_host, smtp_port,"
         " smtp_user, smtp_pass, smtp_from, smtp_to, alert_node_down,"
-        " alert_cert_expiry, alert_deploy_fail)"
-        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " alert_server_down, alert_cert_expiry, alert_deploy_fail)"
+        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,"
         " webhook_url=excluded.webhook_url, smtp_host=excluded.smtp_host,"
         " smtp_port=excluded.smtp_port, smtp_user=excluded.smtp_user,"
         " smtp_pass=excluded.smtp_pass, smtp_from=excluded.smtp_from,"
         " smtp_to=excluded.smtp_to, alert_node_down=excluded.alert_node_down,"
+        " alert_server_down=excluded.alert_server_down,"
         " alert_cert_expiry=excluded.alert_cert_expiry,"
         " alert_deploy_fail=excluded.alert_deploy_fail",
         (
@@ -65,10 +67,11 @@ def save_settings(data):
             data.get("smtp_host", ""),
             int(data.get("smtp_port") or 587),
             data.get("smtp_user", ""),
-            data.get("smtp_pass", ""),
+            data["smtp_pass"],
             data.get("smtp_from", ""),
             data.get("smtp_to", ""),
             int(bool(data.get("alert_node_down"))),
+            int(bool(data.get("alert_server_down"))),
             int(bool(data.get("alert_cert_expiry"))),
             int(bool(data.get("alert_deploy_fail"))),
         ),
@@ -154,6 +157,44 @@ def _probe(node):
         return False, str(exc)
 
 
+def _stat_rows(node):
+    """Server-Zeilen der Runtime-Statistik (leer bei Fehlern/Offline)."""
+    try:
+        return [r for r in runtimesvc.show_stat(node) if r.get("type_name") == "server"]
+    except Exception:
+        return []
+
+
+def _check_servers(online_nodes):
+    """Meldet DOWN-/UP-Übergänge einzelner Backend-Server."""
+    if not online_nodes:
+        return
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        stats = list(pool.map(_stat_rows, online_nodes))
+    for node, rows in zip(online_nodes, stats):
+        for r in rows:
+            status = str(r.get("status") or "").strip().upper()
+            head = status.split(None, 1)[0].split("(", 1)[0] if status else ""
+            key = f"server_down:{node['id']}:{r['pxname']}/{r['svname']}"
+            is_down = head == "DOWN"
+            was_down = _state_get(key) == "1"
+            if is_down and not was_down:
+                _state_set(key, "1")
+                send(
+                    f"🔴 Server DOWN: {node['cluster_name']}/{node['name']} – "
+                    f"{r['pxname']}/{r['svname']}"
+                    f" (Status: {r.get('status') or '?'},"
+                    f" Check: {r.get('check_status') or '-'})"
+                )
+            elif not is_down and was_down:
+                _state_set(key, "0")
+                if head == "UP":
+                    send(
+                        f"✅ Server wieder UP: {node['cluster_name']}/{node['name']}"
+                        f" – {r['pxname']}/{r['svname']}"
+                    )
+
+
 def _check_once():
     st = get_settings()
     if not st.get("enabled"):
@@ -162,10 +203,13 @@ def _check_once():
         "SELECT n.*, c.name AS cluster_name FROM nodes n"
         " JOIN clusters c ON c.id = n.cluster_id"
     )
+    online_nodes = []
     if nodes:
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(_probe, nodes))
         for node, (ok, err) in zip(nodes, results):
+            if ok:
+                online_nodes.append(node)
             key = f"node_down:{node['id']}"
             was_down = _state_get(key) == "1"
             if not ok and not was_down:
@@ -181,6 +225,8 @@ def _check_once():
                     send(
                         f"✅ Node wieder ONLINE: {node['cluster_name']}/{node['name']}"
                     )
+    if st.get("alert_server_down"):
+        _check_servers(online_nodes)
     if st.get("alert_cert_expiry"):
         today = datetime.now(timezone.utc).date().isoformat()
         for cert in dbmod.q(

@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS alert_settings (
     smtp_from TEXT DEFAULT '',
     smtp_to TEXT DEFAULT '',
     alert_node_down INTEGER DEFAULT 1,
+    alert_server_down INTEGER DEFAULT 1,
     alert_cert_expiry INTEGER DEFAULT 1,
     alert_deploy_fail INTEGER DEFAULT 1
 );
@@ -260,6 +261,13 @@ def init_db():
     if "token_version" not in user_columns:
         db.execute(
             "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+        )
+    alert_settings_columns = {
+        row["name"] for row in db.execute("PRAGMA table_info(alert_settings)").fetchall()
+    }
+    if "alert_server_down" not in alert_settings_columns:
+        db.execute(
+            "ALTER TABLE alert_settings ADD COLUMN alert_server_down INTEGER DEFAULT 1"
         )
     keepalived_columns = {
         row["name"] for row in db.execute("PRAGMA table_info(keepalived)").fetchall()

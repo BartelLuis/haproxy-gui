@@ -736,3 +736,88 @@ def test_keepalived_auth_pass_is_masked_in_get(env, cluster):
     )
     router.put_keepalived(cid, body_masked, user={"username": "tester"})
     assert ksvc.get_cluster_config(cid)["config"]["auth_pass"] == "sneaky"
+
+
+def _server_stat(px, sv, status, check="L4OK"):
+    return {
+        "pxname": px, "svname": sv, "status": status, "check_status": check,
+        "type_name": "server", "type": "2", "scur": "1",
+    }
+
+
+def test_alerting_reports_server_down_and_up_transitions(env, cluster, monkeypatch):
+    from app.services import alerting as alertsvc
+
+    node = dict(cluster["node"], cluster_name=cluster["cluster"]["name"])
+    statuses = {"current": "UP"}
+
+    def fake_show_info(n):
+        return {"Version": "x"}
+
+    def fake_show_stat(n):
+        return [
+            _server_stat("app_backend", "app1", statuses["current"]),
+            _server_stat("app_backend", "app2", "UP"),
+        ]
+
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_info", fake_show_info)
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_stat", fake_show_stat)
+    sent = []
+    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message))
+
+    alertsvc.save_settings({"enabled": 1, "alert_server_down": 1})
+
+    alertsvc._check_once()
+    assert sent == []  # alles UP -> kein Alert
+
+    statuses["current"] = "DOWN"
+    alertsvc._check_once()
+    assert len(sent) == 1 and "Server DOWN" in sent[0] and "app_backend/app1" in sent[0]
+
+    alertsvc._check_once()  # immer noch DOWN -> kein Doppelt-Alert
+    assert len(sent) == 1
+
+    statuses["current"] = "UP"
+    alertsvc._check_once()
+    assert len(sent) == 2 and "wieder UP" in sent[1]
+
+    alertsvc._check_once()
+    assert len(sent) == 2
+
+
+def test_alerting_server_alerts_can_be_disabled(env, cluster, monkeypatch):
+    from app.services import alerting as alertsvc
+
+    node = dict(cluster["node"], cluster_name=cluster["cluster"]["name"])
+
+    monkeypatch.setattr(alertsvc.runtimesvc, "show_info", lambda n: {"Version": "x"})
+    monkeypatch.setattr(
+        alertsvc.runtimesvc, "show_stat",
+        lambda n: [_server_stat("app_backend", "app1", "DOWN")],
+    )
+    sent = []
+    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message))
+
+    alertsvc.save_settings({"enabled": 1, "alert_server_down": 0})
+    alertsvc._check_once()
+    assert sent == []
+
+
+def test_alerting_ignores_offline_nodes_for_server_alerts(env, cluster, monkeypatch):
+    from app.services import alerting as alertsvc
+
+    monkeypatch.setattr(
+        alertsvc.runtimesvc, "show_info",
+        lambda n: (_ for _ in ()).throw(RuntimeError("offline")),
+    )
+    called = []
+    monkeypatch.setattr(
+        alertsvc.runtimesvc, "show_stat", lambda n: called.append(n) or [],
+    )
+    sent = []
+    monkeypatch.setattr(alertsvc, "send", lambda message: sent.append(message))
+
+    alertsvc.save_settings({"enabled": 1, "alert_server_down": 1})
+    alertsvc._check_once()
+    assert called == []  # Node offline -> Statistik wird gar nicht erst abgefragt
+    assert all("Server DOWN" not in m for m in sent)

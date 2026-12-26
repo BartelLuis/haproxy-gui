@@ -1909,6 +1909,7 @@
         </div>
         <h4>Ereignisse</h4>
         <label class="check"><input type="checkbox" name="alert_node_down" ${st.alert_node_down ? "checked" : ""}> Node offline/online</label>
+        <label class="check"><input type="checkbox" name="alert_server_down" ${st.alert_server_down ? "checked" : ""}> Backend-Server DOWN/UP</label>
         <label class="check"><input type="checkbox" name="alert_cert_expiry" ${st.alert_cert_expiry ? "checked" : ""}> Zertifikat läuft ab (&lt; 14 Tage)</label>
         <label class="check"><input type="checkbox" name="alert_deploy_fail" ${st.alert_deploy_fail ? "checked" : ""}> Deploy fehlgeschlagen</label>
         <div class="btn-row">
@@ -1921,7 +1922,7 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const body = Object.fromEntries(fd.entries());
-      ["enabled", "alert_node_down", "alert_cert_expiry", "alert_deploy_fail"].forEach(
+      ["enabled", "alert_node_down", "alert_server_down", "alert_cert_expiry", "alert_deploy_fail"].forEach(
         (k) => (body[k] = fd.get(k) === "on")
       );
       body.smtp_port = parseInt(body.smtp_port, 10) || 587;

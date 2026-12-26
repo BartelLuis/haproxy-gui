@@ -18,6 +18,7 @@ class AlertSettingsIn(BaseModel):
     smtp_from: str = ""
     smtp_to: str = ""
     alert_node_down: bool = True
+    alert_server_down: bool = True
     alert_cert_expiry: bool = True
     alert_deploy_fail: bool = True
 
