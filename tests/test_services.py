@@ -872,3 +872,106 @@ def test_webhook_settings_validation(env):
     alertsvc.save_settings(
         {"enabled": 0, "webhook_type": "slack", "webhook_channel": "#ops"})
     assert alertsvc.get_settings()["webhook_type"] == "slack"
+
+
+def test_fetch_live_config_via_ssh(env, monkeypatch):
+    from app.services import deploy as deploysvc
+
+    node = {
+        "name": "remote", "config_path": "/etc/haproxy/haproxy.cfg",
+        "is_local": 0,
+    }
+    monkeypatch.setattr(
+        deploysvc.sshclient, "run_ssh",
+        lambda n, cmd, timeout=15: (0, "global\n", ""),
+    )
+    assert deploysvc.fetch_live_config(node) == "global\n"
+
+    def failing(n, cmd, timeout=15):
+        return 1, "", "No such file"
+
+    monkeypatch.setattr(deploysvc.sshclient, "run_ssh", failing)
+    with pytest.raises(RuntimeError, match="Config konnte nicht gelesen"):
+        deploysvc.fetch_live_config(node)
+
+
+def test_verify_online_retries_until_success(env, monkeypatch):
+    from app.services import deploy as deploysvc
+
+    attempts = []
+
+    def flaky(node):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise RuntimeError("not yet")
+        return {"Version": "3.0"}
+
+    monkeypatch.setattr(deploysvc.runtime, "show_info", flaky)
+    monkeypatch.setattr(deploysvc.time, "sleep", lambda s: None)
+    assert deploysvc._verify_online({}, attempts=5) == {"Version": "3.0"}
+    assert len(attempts) == 3
+
+
+def test_ensure_online_after_reload_rolls_back_on_dead_node(env, monkeypatch):
+    from app.services import deploy as deploysvc
+
+    monkeypatch.setattr(deploysvc, "_verify_online", lambda node: None)
+    log = []
+    rolled = []
+    error = deploysvc._ensure_online_after_reload(
+        {}, log, lambda: rolled.append(1) or True
+    )
+    assert rolled == [1]
+    assert error and "Rollback" in error
+
+    # Rollback schlägt fehl -> entsprechende Rückmeldung
+    error = deploysvc._ensure_online_after_reload(
+        {}, log, lambda: rolled.append(2) or False
+    )
+    assert "Rollback fehlgeschlagen" in error
+
+    # Node antwortet direkt -> kein Rollback
+    monkeypatch.setattr(deploysvc, "_verify_online", lambda node: {"Version": "x"})
+    log.clear()
+    assert deploysvc._ensure_online_after_reload({}, log, lambda: False) is None
+    assert rolled[-1] == 2
+
+
+def test_deploy_diff_endpoint_reports_changes(env, cluster, monkeypatch):
+    from app.routers import clusters as clusters_router
+
+    cluster_rows = {}
+
+    def fake_fetch(node):
+        return "global\n    stats timeout 30s\n"
+
+    def fake_generate(cluster, node):
+        return cluster_rows.get("cfg", "global\n    stats timeout 30s\n")
+
+    monkeypatch.setattr(clusters_router.deploysvc, "fetch_live_config", fake_fetch)
+    monkeypatch.setattr(clusters_router, "generate_config", fake_generate)
+
+    cid = cluster["cluster"]["id"]
+    body = clusters_router.DeployIn()
+
+    # Keine Unterschiede
+    res = clusters_router.deploy_diff(cid, body, user={"username": "tester"})
+    assert len(res["results"]) == 1
+    assert res["results"][0]["changed"] is False
+    assert res["results"][0]["diff"] == "(keine Unterschiede)"
+
+    # Mit Änderungen
+    cluster_rows["cfg"] = "global\n    stats timeout 60s\n"
+    res = clusters_router.deploy_diff(cid, body, user={"username": "tester"})
+    assert res["results"][0]["changed"] is True
+    assert "-    stats timeout 30s" in res["results"][0]["diff"]
+    assert "+    stats timeout 60s" in res["results"][0]["diff"]
+
+    # Node nicht lesbar
+    def broken_fetch(node):
+        raise RuntimeError("ssh down")
+
+    monkeypatch.setattr(clusters_router.deploysvc, "fetch_live_config", broken_fetch)
+    res = clusters_router.deploy_diff(cid, body, user={"username": "tester"})
+    assert res["results"][0]["changed"] is None
+    assert res["results"][0]["error"]

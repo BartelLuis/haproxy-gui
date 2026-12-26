@@ -1415,6 +1415,7 @@
         </div>
         <div class="btn-row">
           <button class="btn" id="btn-preview">Konfiguration anzeigen</button>
+          <button class="btn" id="btn-diff">Diff zu Nodes (Pre-Deploy)</button>
           <button class="btn" id="btn-validate">Nur validieren</button>
           <button class="btn primary" id="btn-deploy">Validieren + Deployen + Reload</button>
         </div>
@@ -1430,6 +1431,31 @@
         out.textContent = await api(`/api/clusters/${cid()}/config`);
       } catch (e) {
         out.textContent = "Fehler: " + e.message;
+      }
+    };
+    $("#btn-diff").onclick = async () => {
+      const box = $("#deploy-results");
+      box.innerHTML = '<div class="loading">Vergleiche Live-Configs der Nodes…</div>';
+      try {
+        const res = await api(`/api/clusters/${cid()}/deploy-diff`, "POST", {});
+        box.innerHTML = res.results
+          .map(
+            (r) => `
+          <div class="deploy-node">
+            <b>${esc(r.node)}</b> ${
+              r.error
+                ? `<span class="badge err">FEHLER</span>
+                   <div class="error-text">${esc(r.error)}</div>`
+                : r.changed
+                  ? '<span class="badge warn">ÄNDERUNGEN</span>'
+                  : '<span class="badge ok">AKTUELL</span>'
+            }
+            <pre class="code-view">${diffHtml(r.diff)}</pre>
+          </div>`
+          )
+          .join("");
+      } catch (e) {
+        box.innerHTML = `<div class="error-text">${esc(e.message)}</div>`;
       }
     };
     const runDeploy = async (validateOnly) => {

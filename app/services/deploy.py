@@ -1,9 +1,11 @@
+import logging
 import os
 import shlex
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 from .. import db as dbmod
 from . import alerting, certs as certsvc
@@ -11,7 +13,24 @@ from . import runtime, sshclient
 from .configgen import generate_config
 from . import validate as v
 
+logger = logging.getLogger(__name__)
+
 MASTER_PID = "/run/haproxy/master.pid"
+
+
+def fetch_live_config(node):
+    """Liest die aktuell aktive Konfiguration eines Nodes (für Pre-Deploy-Diffs)."""
+    path = v.clean_path(node["config_path"], "config_path")
+    if node.get("is_local"):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    rc, out, err = sshclient.run_ssh(node, f"cat {shlex.quote(path)}", timeout=15)
+    if rc != 0:
+        raise RuntimeError(
+            "Config konnte nicht gelesen werden: "
+            + ((err or out).strip() or "Datei nicht gefunden")
+        )
+    return out
 
 
 def _group_cert_files(cert_files):
@@ -134,6 +153,46 @@ def _rollback_remote(node, path, log):
     return success
 
 
+def _verify_online(node, attempts=5, delay=2):
+    """Wartet kurz auf eine Antwort des Runtime-Sockets; None bei Timeout."""
+    for _ in range(attempts):
+        try:
+            return runtime.show_info(node)
+        except Exception:
+            time.sleep(delay)
+    return None
+
+
+def _ensure_online_after_reload(node, log, rollback):
+    """Verifiziert den Runtime-Socket nach dem Reload.
+
+    Antwortet der Node nicht, wird die vorherige Config automatisch
+    wiederhergestellt (Auto-Rollback). Rückgabe: None oder Fehlermeldung.
+    """
+    info = _verify_online(node)
+    if info:
+        log.append(
+            f"Node online – HAProxy {info.get('Version', '?')}, "
+            f"Uptime {info.get('Uptime', '?')}"
+        )
+        return None
+    log.append("Node nach dem Reload nicht erreichbar – automatischer Rollback")
+    if not rollback():
+        return (
+            "Node nach dem Deploy nicht erreichbar und Rollback fehlgeschlagen"
+            " – bitte manuell prüfen"
+        )
+    if _verify_online(node):
+        return (
+            "Node nach dem Deploy nicht erreichbar – automatischer Rollback auf"
+            " die vorherige Config wurde ausgeführt"
+        )
+    return (
+        "Rollback auf die vorherige Config ausgeführt, Node bleibt aber"
+        " unerreichbar (Netzwerk-/Reload-Problem?)"
+    )
+
+
 def deploy_node(cluster, node, validate_only=False, content=None,
                 user="system", note=""):
     log = []
@@ -207,6 +266,11 @@ def deploy_node(cluster, node, validate_only=False, content=None,
             if not success:
                 _rollback_local(path, node, log)
                 return fail("Reload fehlgeschlagen: " + msg)
+            error = _ensure_online_after_reload(
+                node, log, lambda: _rollback_local(path, node, log)
+            )
+            if error:
+                return fail(error)
         else:
             sshclient.ssh_write(node, new_path, cfg.encode())
             log.append(f"Konfiguration nach {new_path} hochgeladen")
@@ -239,15 +303,13 @@ def deploy_node(cluster, node, validate_only=False, content=None,
             if not success:
                 _rollback_remote(node, path, log)
                 return fail("Reload fehlgeschlagen: " + msg)
-
-        try:
-            info = runtime.show_info(node)
-            log.append(
-                f"Node online – HAProxy {info.get('Version', '?')}, "
-                f"Uptime {info.get('Uptime', '?')}"
+            error = _ensure_online_after_reload(
+                node, log, lambda: _rollback_remote(node, path, log)
             )
-        except Exception:
-            log.append("Runtime-Check fehlgeschlagen")
+            if error:
+                return fail(error)
+
         return ok()
     except Exception:
+        logger.exception("Deployment fehlgeschlagen für Node '%s'", node.get("name"))
         return fail("Deployment fehlgeschlagen")

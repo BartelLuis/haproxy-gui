@@ -1,3 +1,4 @@
+import difflib
 import logging
 import sqlite3
 
@@ -241,6 +242,64 @@ def preview_config(cid: int, node_id: int | None = None):
         raise HTTPException(400, str(exc))
 
 
+DIFF_LINE_LIMIT = 400
+
+
+def _cluster_nodes(cid, node_ids):
+    if node_ids:
+        placeholders = ",".join("?" for _ in node_ids)
+        nodes = dbmod.q(
+            f"SELECT * FROM nodes WHERE cluster_id = ? AND id IN ({placeholders})",
+            (cid, *node_ids),
+        )
+    else:
+        nodes = dbmod.q("SELECT * FROM nodes WHERE cluster_id = ?", (cid,))
+    return nodes
+
+
+@router.post("/clusters/{cid}/deploy-diff")
+def deploy_diff(cid: int, body: DeployIn, user=Depends(auth.require_auth)):
+    """Zeigt pro Node den Diff zwischen Live-Config und neu generierter Config."""
+    cluster = _get_cluster(cid)
+    nodes = _cluster_nodes(cid, body.node_ids)
+    if not nodes:
+        raise HTTPException(400, "Cluster hat keine Nodes")
+    results = []
+    for node in nodes:
+        try:
+            live = deploysvc.fetch_live_config(node)
+            new = generate_config(cluster, node)
+        except Exception:
+            logger.exception("Pre-Deploy-Diff fehlgeschlagen für Node %s", node["id"])
+            results.append({
+                "node": node["name"], "changed": None, "diff": "",
+                "error": "Live-Config konnte nicht gelesen werden",
+            })
+            continue
+        diff_lines = list(
+            difflib.unified_diff(
+                live.splitlines(), new.splitlines(),
+                fromfile=f"aktiv ({node['name']})", tofile="neu generiert",
+                lineterm="",
+            )
+        )
+        truncated = len(diff_lines) > DIFF_LINE_LIMIT
+        if truncated:
+            diff_lines = diff_lines[:DIFF_LINE_LIMIT]
+            diff_lines.append(f"… Diff gekürzt ({DIFF_LINE_LIMIT} Zeilen)")
+        results.append({
+            "node": node["name"],
+            "changed": live != new,
+            "diff": "\n".join(diff_lines) or "(keine Unterschiede)",
+            "error": "",
+        })
+    audit(
+        user["username"], "cluster.deploydiff",
+        f"{cluster['name']}: {len(nodes)} Node(s)",
+    )
+    return {"results": results}
+
+
 class DeployResult(BaseModel):
     results: list
 
@@ -248,14 +307,7 @@ class DeployResult(BaseModel):
 @router.post("/clusters/{cid}/deploy")
 def deploy_cluster(cid: int, body: DeployIn, user=Depends(auth.require_auth)):
     cluster = _get_cluster(cid)
-    if body.node_ids:
-        placeholders = ",".join("?" for _ in body.node_ids)
-        nodes = dbmod.q(
-            f"SELECT * FROM nodes WHERE cluster_id = ? AND id IN ({placeholders})",
-            (cid, *body.node_ids),
-        )
-    else:
-        nodes = dbmod.q("SELECT * FROM nodes WHERE cluster_id = ?", (cid,))
+    nodes = _cluster_nodes(cid, body.node_ids)
     if not nodes:
         raise HTTPException(400, "Cluster hat keine Nodes")
     results = []
