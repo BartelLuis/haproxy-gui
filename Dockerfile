@@ -1,4 +1,4 @@
-FROM haproxy:3.4-alpine
+FROM haproxy:3.5-alpine
 
 USER root
 
