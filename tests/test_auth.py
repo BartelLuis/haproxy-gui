@@ -23,11 +23,36 @@ def test_token_contains_session_version(env):
     token = auth.create_token(user)
     assert auth.verify_token(token)["token_version"] == 0
     db.execute("UPDATE users SET token_version = 1 WHERE id = ?", (user["id"],))
-    fresh = auth.create_token(user)
+    # Neu anmeldende Sessions übernehmen die aktuelle Version aus der DB...
+    relogin = auth.check_credentials("admin", "test123")
+    fresh = auth.create_token(relogin)
     assert auth.verify_token(fresh)["token_version"] == 1
-    # Token mit alter Version bleibt signaturtechnisch gültig; require_auth
-    # lehnt ihn aber ab (Versionsvergleich gegen die DB).
+    # ...während Tokens mit alter Version von require_auth abgewiesen werden.
     assert auth.verify_token(token)["token_version"] == 0
+
+
+def test_login_token_freezes_version_at_credential_check(env):
+    """TOCTOU-Regression: Ein laufender Login darf nach einem gleichzeitigen
+    Passwortwechsel keine gültige (neu versionierte) Session erhalten."""
+    auth, db = env["auth"], env["db"]
+    user = auth.check_credentials("admin", "test123")
+    assert user["token_version"] == 0
+
+    # Gleichzeitiger Passwortwechsel: Version wird inkrementiert
+    db.execute(
+        "UPDATE users SET password_hash = ?, token_version = token_version + 1"
+        " WHERE id = ?",
+        (auth.hash_password("anders12345"), user["id"]),
+    )
+
+    # Der noch laufende Login signiert die EINGEFRORENE Version (0)
+    token = auth.create_token(user)
+    assert auth.verify_token(token)["token_version"] == 0
+
+    # Ein Login mit den neuen Credentials erhält die neue Version
+    relogin = auth.check_credentials("admin", "anders12345")
+    assert relogin["token_version"] == 1
+    assert auth.verify_token(auth.create_token(relogin))["token_version"] == 1
 
 
 def test_legacy_token_without_version_still_valid(env):

@@ -139,15 +139,25 @@ def seed_admin():
 def check_credentials(username, password):
     row = db.one("SELECT * FROM users WHERE username = ?", (username,))
     if row and verify_password(password, row["password_hash"]):
-        return {"id": row["id"], "username": row["username"], "role": row["role"]}
+        return {
+            "id": row["id"], "username": row["username"], "role": row["role"],
+            # Version Snapshot zum Zeitpunkt der Passwortprüfung: ein nebenläufiger
+            # Passwortwechsel inkrementiert danach die Version, damit das hier
+            # erzeugte Token beim Versionsvergleich abgewiesen wird (TOCTOU-Schutz).
+            "token_version": int(row["token_version"]),
+        }
     return None
 
 
-def create_token(user):
-    version = 0
-    if user.get("id", 0) > 0:
-        row = db.one("SELECT token_version FROM users WHERE id = ?", (user["id"],))
-        version = int(row["token_version"]) if row else 0
+def create_token(user, version=None):
+    if version is None:
+        if user.get("token_version") is not None:
+            version = int(user["token_version"])
+        elif user.get("id", 0) > 0:
+            row = db.one("SELECT token_version FROM users WHERE id = ?", (user["id"],))
+            version = int(row["token_version"]) if row else 0
+        else:
+            version = 0
     exp = int(time.time()) + TOKEN_TTL
     payload = f"{user['id']}:{user['username']}:{user['role']}:{exp}:{version}"
     sig = hmac.new(_get_secret(), payload.encode(), hashlib.sha256).hexdigest()

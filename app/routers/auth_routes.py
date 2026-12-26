@@ -173,8 +173,11 @@ def change_password(
         (auth.hash_password(body.new_password), row["id"]),
     )
     audit(row["username"], "password.change", "")
-    # Neue Session für den angemeldeten Client ausstellen
-    token = auth.create_token(user)
+    # Neue Session mit der Version aus dem eigenen Update ausstellen. Der Client
+    # hat das NEUE Passwort bewiesen, daher ist die aktuelle Version hier das
+    # korrekte Issue-Level (kein TOCTOU-Fenster wie beim Login mit Alt-Credentials).
+    fresh = dbmod.one("SELECT token_version FROM users WHERE id = ?", (row["id"],))
+    token = auth.create_token(user, version=int(fresh["token_version"]))
     response.set_cookie(
         "hg_token", token, httponly=True, samesite="lax",
         secure=_request_is_secure(request), max_age=auth.TOKEN_TTL,
