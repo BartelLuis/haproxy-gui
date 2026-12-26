@@ -15,12 +15,15 @@ DEFAULTS = {
 
 
 def get_settings():
+    from .. import auth
+
     row = dbmod.one("SELECT value FROM alert_state WHERE key = 'ldap_settings'")
     if row:
         import json
 
         data = dict(DEFAULTS)
         data.update(json.loads(row["value"]))
+        data["bind_password"] = auth.decrypt_secret(data.get("bind_password") or "")
         return data
     return dict(DEFAULTS)
 
@@ -28,9 +31,21 @@ def get_settings():
 def save_settings(data):
     import json
 
+    from .. import auth
+
     current = get_settings()
     if not data.get("bind_password"):
         data["bind_password"] = current.get("bind_password", "")
+    data["server_uri"] = (data.get("server_uri") or "").strip()
+    if data["server_uri"] and not data["server_uri"].lower().startswith(
+        ("ldap://", "ldaps://")
+    ):
+        raise ValueError("LDAP-Server-URI muss mit ldap:// oder ldaps:// beginnen")
+    if data["bind_password"]:
+        data["bind_password"] = auth.encrypt_secret(data["bind_password"])
+    if data["server_uri"].lower().startswith("ldaps://"):
+        # ldaps ohne Zertifikatsprüfung wäre MITM-offen -> STARTTLS/TLS erzwingen
+        data["use_tls"] = 1
     dbmod.execute(
         "INSERT INTO alert_state (key, value) VALUES (?, ?)"
         " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -54,6 +69,22 @@ def _role_from_groups(member_of, st):
     return st.get("default_role") or "viewer"
 
 
+def _ldap_server(st):
+    """Server mit erzwungener Zertifikatsprüfung für ldaps:// und STARTTLS."""
+    import ssl
+
+    import ldap3
+
+    uri = (st.get("server_uri") or "").strip()
+    use_tls = bool(st.get("use_tls")) or uri.lower().startswith("ldaps://")
+    return ldap3.Server(
+        uri,
+        get_info=ldap3.NONE,
+        connect_timeout=5,
+        tls=ldap3.Tls(validate=ssl.CERT_REQUIRED) if use_tls else None,
+    )
+
+
 def authenticate(username, password):
     """
     Authentifiziert gegen LDAP.
@@ -67,20 +98,15 @@ def authenticate(username, password):
     except ImportError:
         return None
     try:
-        import ssl
+        from .. import auth
 
-        server = ldap3.Server(
-            st["server_uri"],
-            get_info=ldap3.NONE,
-            connect_timeout=5,
-            tls=ldap3.Tls(validate=ssl.CERT_REQUIRED) if st.get("use_tls") else None,
-        )
+        server = _ldap_server(st)
         # 1) Service-Bind zum Suchen (falls konfiguriert)
         if st.get("bind_dn"):
             search_conn = ldap3.Connection(
                 server,
                 user=st["bind_dn"],
-                password=st.get("bind_password") or "",
+                password=auth.decrypt_secret(st.get("bind_password") or ""),
                 auto_bind=True,
                 receive_timeout=10,
             )
@@ -125,13 +151,13 @@ def test_connection():
     except ImportError:
         return False, "ldap3 ist nicht installiert"
     try:
-        server = ldap3.Server(
-            st["server_uri"], get_info=ldap3.NONE, connect_timeout=5
-        )
+        from .. import auth
+
+        server = _ldap_server(st)
         conn = ldap3.Connection(
             server,
             user=st.get("bind_dn") or None,
-            password=st.get("bind_password") or None,
+            password=auth.decrypt_secret(st.get("bind_password") or "") or None,
             receive_timeout=8,
         )
         if conn.bind():

@@ -29,15 +29,21 @@ UPLOAD_STAGES = {
 
 
 class _VerifyHostKey(paramiko.MissingHostKeyPolicy):
-    """TOFU: bekannte Keys akzeptieren, neue speichern, geänderte ablehnen."""
+    """TOFU: bekannte Keys akzeptieren, neue speichern, geänderte ablehnen.
+
+    Wichtig: Ein vorgestellter Key muss gegen ALLE gespeicherten Key-Typen des
+    Hosts geprüft werden, sonst könnte ein Angreifer über einen zusätzlichen
+    Key-Typ (z. B. ssh-ed25519 statt ssh-rsa) als MITM akzeptiert werden.
+    """
 
     def missing_host_key(self, client, hostname, key):
         known = paramiko.HostKeys()
         if os.path.exists(KNOWN_HOSTS):
             known.load(KNOWN_HOSTS)
         ktype = key.get_name()
-        if hostname in known and ktype in known[hostname]:
-            if known[hostname][ktype] == key:
+        if hostname in known:
+            stored = known[hostname]
+            if any(stored_key == key for stored_key in stored.values()):
                 return
             raise paramiko.SSHException(
                 f"Host-Key für {hostname} hat sich geändert – möglicher MITM-Angriff!"

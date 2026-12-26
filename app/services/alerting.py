@@ -1,5 +1,7 @@
 import asyncio
 import smtplib
+import ssl as ssl_mod
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -7,6 +9,7 @@ from email.message import EmailMessage
 
 from .. import db as dbmod
 from . import runtime as runtimesvc
+from .validate import clean_webhook_url
 
 DEFAULTS = {
     "enabled": 0,
@@ -24,18 +27,26 @@ DEFAULTS = {
 
 
 def get_settings():
+    from .. import auth
+
     row = dbmod.one("SELECT * FROM alert_settings WHERE id = 1")
     if row:
         data = dict(DEFAULTS)
         data.update(row)
+        data["smtp_pass"] = auth.decrypt_secret(data.get("smtp_pass") or "")
         return data
     return dict(DEFAULTS)
 
 
 def save_settings(data):
+    from .. import auth
+
     current = get_settings()
     if not data.get("smtp_pass"):
         data["smtp_pass"] = current.get("smtp_pass", "")
+    if data["smtp_pass"]:
+        data["smtp_pass"] = auth.encrypt_secret(data["smtp_pass"])
+    data["webhook_url"] = clean_webhook_url(data.get("webhook_url", ""))
     dbmod.execute(
         "INSERT INTO alert_settings (id, enabled, webhook_url, smtp_host, smtp_port,"
         " smtp_user, smtp_pass, smtp_from, smtp_to, alert_node_down,"
@@ -84,15 +95,20 @@ def send(message):
         return ["Alerts sind deaktiviert"]
     errors = []
     if st.get("webhook_url"):
-        try:
-            payload = ('{"text": ' + _json_str(message) + "}").encode()
-            req = urllib.request.Request(
-                st["webhook_url"], data=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            urllib.request.urlopen(req, timeout=10)
-        except Exception:
-            errors.append("Webhook: Versand fehlgeschlagen")
+        url = st["webhook_url"]
+        # SSRF-Schutz: nur http/https; file:// und ftp:// sind nicht erlaubt.
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            errors.append("Webhook: nur http/https-URLs werden unterstützt")
+        else:
+            try:
+                payload = ('{"text": ' + _json_str(message) + "}").encode()
+                req = urllib.request.Request(
+                    url, data=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(req, timeout=10)
+            except Exception:
+                errors.append("Webhook: Versand fehlgeschlagen")
     if st.get("smtp_host") and st.get("smtp_to"):
         try:
             msg = EmailMessage()
@@ -102,7 +118,7 @@ def send(message):
             msg.set_content(message)
             with smtplib.SMTP(st["smtp_host"], int(st.get("smtp_port") or 587), timeout=15) as smtp:
                 smtp.ehlo()
-                smtp.starttls()
+                smtp.starttls(context=ssl_mod.create_default_context())
                 if st.get("smtp_user"):
                     smtp.login(st["smtp_user"], st.get("smtp_pass") or "")
                 smtp.send_message(msg)
