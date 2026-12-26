@@ -18,6 +18,9 @@ class FrontendIn(BaseModel):
     name: str
     bind_ip: str = "*"
     bind_family: str = "ipv4"
+    # Kanonisch: Liste von Bind-Adressen ('*', '::', IPs oder Hostnamen).
+    # Fehlt sie (alte Clients), wird sie aus bind_ip/bind_family abgeleitet.
+    bind_ips: list[str] | None = None
     port: int
     mode: str = "http"
     use_ssl: bool = False
@@ -59,19 +62,24 @@ def _validate(body: FrontendIn, cert_ids: list[int]):
         raise HTTPException(400, "Rate-Limits werden nur für HTTP-Frontends unterstützt")
     try:
         v.clean_name(body.name, "Frontend-Name")
-        bind_ip = v.clean_bind_ip(body.bind_ip, "bind_ip")
-        body.bind_ip = bind_ip
-        if body.bind_family == "dual" and bind_ip not in ("*", "::"):
-            raise ValueError("Dual-Stack-Binds benötigen die Wildcard-Adresse '*'")
-        if bind_ip != "*":
-            try:
-                address_family = ipaddress.ip_address(bind_ip).version
-            except ValueError:
-                address_family = None
-            if body.bind_family == "ipv4" and address_family == 6:
-                raise ValueError("IPv4-Binds benötigen eine IPv4-Adresse")
-            if body.bind_family == "ipv6" and address_family == 4:
-                raise ValueError("IPv6-Binds benötigen eine IPv6-Adresse")
+        if body.bind_ips is not None:
+            body.bind_ips = v.clean_bind_ips(body.bind_ips)
+            body.bind_ip, body.bind_family = v.bind_mirror(body.bind_ips)
+        else:
+            bind_ip = v.clean_bind_ip(body.bind_ip, "bind_ip")
+            body.bind_ip = bind_ip
+            if body.bind_family == "dual" and bind_ip not in ("*", "::"):
+                raise ValueError("Dual-Stack-Binds benötigen die Wildcard-Adresse '*'")
+            if bind_ip != "*":
+                try:
+                    address_family = ipaddress.ip_address(bind_ip).version
+                except ValueError:
+                    address_family = None
+                if body.bind_family == "ipv4" and address_family == 6:
+                    raise ValueError("IPv4-Binds benötigen eine IPv4-Adresse")
+                if body.bind_family == "ipv6" and address_family == 4:
+                    raise ValueError("IPv6-Binds benötigen eine IPv6-Adresse")
+            body.bind_ips = v.resolve_bind_list(body.model_dump())
         v.no_newline(body.extra, "extra")
         for acl in body.acls:
             v.clean_name(acl.get("name", ""), "ACL-Name")
@@ -118,6 +126,41 @@ def _validate(body: FrontendIn, cert_ids: list[int]):
             )
 
 
+@router.get("/bind-options")
+def bind_options(cluster_id: int, user=Depends(auth.require_auth)):
+    """Bind-Adressen zur Auswahl im Frontend-Formular: Wildcards, Keepalived-VIPs
+    und Node-IPs des Clusters."""
+    if not dbmod.one("SELECT id FROM clusters WHERE id = ?", (cluster_id,)):
+        raise HTTPException(404, "Cluster nicht gefunden")
+    addresses, seen = [], set()
+
+    def add(value, label):
+        if value not in seen:
+            seen.add(value)
+            addresses.append({"value": value, "label": label})
+
+    add("*", "* (alle IPv4-Adressen)")
+    add("::", ":: (alle IPv6-Adressen)")
+    keepalived = dbmod.one("SELECT vip FROM keepalived WHERE cluster_id = ?", (cluster_id,))
+    if keepalived and keepalived["vip"]:
+        for item in keepalived["vip"].replace(",", "\n").splitlines():
+            item = item.split("%")[0].strip()
+            if not item:
+                continue
+            try:
+                address = ipaddress.ip_address(item.split("/")[0])
+            except ValueError:
+                continue
+            add(str(address), f"{address} (Keepalived-VIP)")
+    for node in dbmod.q("SELECT name, host FROM nodes WHERE cluster_id = ?", (cluster_id,)):
+        try:
+            address = ipaddress.ip_address(node["host"])
+        except ValueError:
+            continue
+        add(str(address), f"{address} (Node {node['name']})")
+    return {"addresses": addresses}
+
+
 @router.get("")
 def list_frontends(cluster_id: int | None = None):
     if cluster_id:
@@ -135,12 +178,14 @@ def create_frontend(body: FrontendIn, user=Depends(auth.require_auth)):
     _validate(body, cert_ids)
     try:
         fid = dbmod.execute(
-            "INSERT INTO frontends (cluster_id, name, bind_ip, bind_family, port, mode, use_ssl,"
-            " cert_id, ssl_redirect, default_backend_id, acls, rules, extra,"
-            " rate_limit_requests, rate_limit_period)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO frontends (cluster_id, name, bind_ip, bind_family, bind_ips,"
+            " port, mode, use_ssl, cert_id, ssl_redirect, default_backend_id, acls, rules,"
+            " extra, rate_limit_requests, rate_limit_period)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                body.cluster_id, body.name, body.bind_ip, body.bind_family, body.port, body.mode,
+                body.cluster_id, body.name, body.bind_ip, body.bind_family,
+                json.dumps(body.bind_ips),
+                body.port, body.mode,
                 int(body.use_ssl), cert_ids[0] if cert_ids else None, int(body.ssl_redirect),
                 body.default_backend_id, json.dumps(body.acls),
                 json.dumps(body.rules), body.extra, body.rate_limit_requests,
@@ -161,11 +206,13 @@ def update_frontend(fid: int, body: FrontendIn, user=Depends(auth.require_auth))
     cert_ids = _cert_ids(body, fid)
     _validate(body, cert_ids)
     dbmod.execute(
-        "UPDATE frontends SET cluster_id=?, name=?, bind_ip=?, bind_family=?, port=?, mode=?,"
-        " use_ssl=?, cert_id=?, ssl_redirect=?, default_backend_id=?, acls=?,"
-        " rules=?, extra=?, rate_limit_requests=?, rate_limit_period=? WHERE id=?",
+        "UPDATE frontends SET cluster_id=?, name=?, bind_ip=?, bind_family=?, bind_ips=?,"
+        " port=?, mode=?, use_ssl=?, cert_id=?, ssl_redirect=?, default_backend_id=?,"
+        " acls=?, rules=?, extra=?, rate_limit_requests=?, rate_limit_period=? WHERE id=?",
         (
-            body.cluster_id, body.name, body.bind_ip, body.bind_family, body.port, body.mode,
+            body.cluster_id, body.name, body.bind_ip, body.bind_family,
+            json.dumps(body.bind_ips),
+            body.port, body.mode,
             int(body.use_ssl), cert_ids[0] if cert_ids else None, int(body.ssl_redirect),
             body.default_backend_id, json.dumps(body.acls), json.dumps(body.rules),
             body.extra, body.rate_limit_requests, body.rate_limit_period, fid,

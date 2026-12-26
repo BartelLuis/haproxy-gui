@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS frontends (
     name TEXT NOT NULL,
     bind_ip TEXT DEFAULT '*',
     bind_family TEXT NOT NULL DEFAULT 'ipv4',
+    bind_ips TEXT NOT NULL DEFAULT '',
     port INTEGER NOT NULL,
     mode TEXT DEFAULT 'http',
     use_ssl INTEGER DEFAULT 0,
@@ -257,6 +258,10 @@ def init_db():
     if "bind_family" not in frontend_columns:
         db.execute(
             "ALTER TABLE frontends ADD COLUMN bind_family TEXT NOT NULL DEFAULT 'ipv4'"
+        )
+    if "bind_ips" not in frontend_columns:
+        db.execute(
+            "ALTER TABLE frontends ADD COLUMN bind_ips TEXT NOT NULL DEFAULT ''"
         )
     if "rate_limit_requests" not in frontend_columns:
         db.execute(

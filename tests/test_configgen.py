@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from app.services import configgen
@@ -60,6 +62,59 @@ def test_generate_dual_stack_frontend_binds(env, cluster):
     cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
     assert "    bind *:443" in cfg
     assert "    bind :::443 v6only" in cfg
+
+
+def test_generate_frontend_multiple_bind_addresses(env, cluster):
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, bind_ips)"
+        " VALUES (?, 'multi', 443, ?)",
+        (cluster["cluster"]["id"], json.dumps(["10.0.0.5", "10.0.0.6"])),
+    )
+    cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
+    assert "    bind 10.0.0.5:443" in cfg
+    assert "    bind 10.0.0.6:443" in cfg
+
+
+def test_generate_frontend_ipv6_bind_address_is_bracketed(env, cluster):
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, bind_ips)"
+        " VALUES (?, 'v6', 443, ?)",
+        (cluster["cluster"]["id"], json.dumps(["2001:db8::5"])),
+    )
+    cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
+    assert "    bind [2001:db8::5]:443 v6only" in cfg
+
+
+def test_generate_frontend_multiple_bind_addresses_with_ssl(env, cluster):
+    from app.services import certmap
+
+    cert_ids = [_add_cert(env, "multi.example.com")]
+    fid = env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, use_ssl, bind_ips)"
+        " VALUES (?, 'https-multi', 443, 1, ?)",
+        (cluster["cluster"]["id"], json.dumps(["10.0.0.5", "2001:db8::5", "*"])),
+    )
+    certmap.save_frontend_certs(fid, cert_ids)
+    node = dict(cluster["node"], cert_dir="/etc/haproxy/certs")
+    cfg = configgen.generate_config(cluster["cluster"], node)
+    # Jede Adresse bekommt die vollständige SSL-Konfiguration
+    assert _bind_lines(cfg) == [
+        "bind 10.0.0.5:443 ssl crt /etc/haproxy/certs/multi.example.com.crt"
+        " alpn h2,http1.1",
+        "bind [2001:db8::5]:443 v6only ssl crt /etc/haproxy/certs/multi.example.com.crt"
+        " alpn h2,http1.1",
+        "bind *:443 ssl crt /etc/haproxy/certs/multi.example.com.crt alpn h2,http1.1",
+    ]
+
+
+def test_generate_frontend_legacy_bind_fields_still_render(env, cluster):
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, bind_ip, bind_family)"
+        " VALUES (?, 'legacy', 8080, '10.0.0.9', 'ipv4')",
+        (cluster["cluster"]["id"],),
+    )
+    cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
+    assert "    bind 10.0.0.9:8080" in cfg
 
 
 def test_generate_ipv6_aware_frontend_rate_limit(env, cluster):
