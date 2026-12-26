@@ -116,6 +116,9 @@ def create_cert(body: CertIn, user=Depends(auth.require_auth)):
     try:
         name = v.clean_name(body.name, "Zertifikatsname")
         domains = [v.clean_domain(d.strip().lower(), "Domain") for d in body.domains if d.strip()]
+        body.provider_config = certsvc.validate_provider_config(
+            body.dns_provider, body.provider_config
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     if not domains:

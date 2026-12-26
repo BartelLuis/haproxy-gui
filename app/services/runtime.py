@@ -66,6 +66,10 @@ def _sanitize_token(value):
 
 
 def runtime_cmd(node, cmd):
+    # Runtime-Kommandos sind immer einzeilig: injizierte Zeilenumbrüche würden
+    # weitere Kommandos auf dem Socket ausführen.
+    if "\n" in cmd or "\r" in cmd:
+        raise ValueError("Runtime-Kommando darf keine Zeilenumbrüche enthalten")
     stype = node.get("socket_type") or "ssh"
     if stype == "tcp":
         return _tcp_cmd(

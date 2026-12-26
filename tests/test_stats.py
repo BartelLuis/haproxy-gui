@@ -97,3 +97,35 @@ def test_server_state_reports_runtime_error_instead_of_success(env, monkeypatch)
     with pytest.raises(HTTPException) as exc:
         stats.server_state(nid, body)
     assert exc.value.detail == "No such backend."
+
+
+def test_map_entries_rejects_command_injection_via_map_id(env, monkeypatch):
+    from app.routers import stats
+
+    executed = []
+    monkeypatch.setattr(
+        stats.runtimesvc, "runtime_cmd",
+        lambda node, cmd: executed.append(cmd) or "0 key1 value1\n",
+    )
+    for malicious in ("0\nshutdown sessions", "0\r\nshutdown sessions", "0;shutdown"):
+        with pytest.raises(HTTPException) as exc:
+            stats.map_entries(_node(env)["id"], malicious)
+        assert exc.value.status_code == 400
+    assert executed == []
+
+
+def test_map_entries_reads_map_entries(env, monkeypatch):
+    from app.routers import stats
+
+    monkeypatch.setattr(
+        stats.runtimesvc, "runtime_cmd", lambda node, cmd: "# id (map) 1\nk1 v1\n\n"
+    )
+    res = stats.map_entries(_node(env)["id"], "1")
+    assert res == {"ok": True, "entries": [{"key": "k1", "value": "v1"}]}
+
+
+def test_runtime_cmd_rejects_multiline_commands(env):
+    from app.services import runtime
+
+    with pytest.raises(ValueError, match="Runtime-Kommando"):
+        runtime.runtime_cmd(_node(env), "show map #0\nclear table rate_limit")

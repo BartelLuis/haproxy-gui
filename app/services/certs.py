@@ -2,6 +2,7 @@ import asyncio
 import glob
 import json
 import os
+import re
 import subprocess
 import threading
 from datetime import datetime, timezone
@@ -92,6 +93,35 @@ PROVIDERS = {
 
 def providers_public():
     return {k: {"label": v["label"], "env": v["env"]} for k, v in PROVIDERS.items()}
+
+
+RE_TECHNITIUM_TOKEN = re.compile(r"^[A-Za-z0-9_.:\-]{1,255}$")
+
+
+def validate_provider_config(provider, cfg):
+    """Prüft provider_config gegen erlaubte ENV-Keys und sichere Werte."""
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict):
+        raise ValueError("provider_config muss ein Objekt sein")
+    allowed = [key for key, _ in PROVIDERS.get(provider, {}).get("env", [])]
+    cleaned = {}
+    for key, value in cfg.items():
+        if key not in allowed:
+            raise ValueError(f"Unbekannter Konfigurationsschlüssel: {key}")
+        if not isinstance(value, str):
+            raise ValueError(f"Wert für {key} muss ein String sein")
+        value = value.strip()
+        if any(c in value for c in "\n\r\x00"):
+            raise ValueError(f"Ungültiger Wert für {key}")
+        if provider == "technitium":
+            if key == "TECHNITIUM_SERVER":
+                value = v.clean_webhook_url(value, "TECHNITIUM_SERVER")
+            elif key == "TECHNITIUM_TOKEN" and not RE_TECHNITIUM_TOKEN.fullmatch(value):
+                raise ValueError("TECHNITIUM_TOKEN: nur Buchstaben, Ziffern und ._-: erlaubt")
+        if value:
+            cleaned[key] = value
+    return cleaned
 
 
 def get_acme_settings() -> dict[str, list[str]]:
@@ -297,6 +327,14 @@ def _write_technitium_hook():
 
 
 def _technitium_env(cfg):
+    # Erneute Prüfung (schützt auch Altbestände aus der DB); unbekannte Keys
+    # werden hier nur ignoriert – strikte Prüfung passiert an der API-Grenze.
+    cfg = {
+        key: value
+        for key, value in (cfg or {}).items()
+        if key in ("TECHNITIUM_SERVER", "TECHNITIUM_TOKEN")
+    }
+    cfg = validate_provider_config("technitium", cfg)
     server = (cfg.get("TECHNITIUM_SERVER") or "").rstrip("/")
     token = cfg.get("TECHNITIUM_TOKEN") or ""
     if not server or not token:

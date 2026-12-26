@@ -60,7 +60,7 @@ def generate_config(cluster, node=None):
     # Zu NAME.crt den separat installierten Schlüssel NAME.key laden.
     lines.append("    ssl-load-extra-del-ext")
     if cluster.get("global_extra"):
-        lines.append(_indent_block(cluster["global_extra"]))
+        lines.append(_indent_block(v.clean_config_block(cluster["global_extra"], "global_extra")))
     lines.append("")
 
     lines.append("defaults")
@@ -75,7 +75,7 @@ def generate_config(cluster, node=None):
     lines.append("    timeout server 30s")
     lines.append("    timeout http-request 10s")
     if cluster.get("defaults_extra"):
-        lines.append(_indent_block(cluster["defaults_extra"]))
+        lines.append(_indent_block(v.clean_config_block(cluster["defaults_extra"], "defaults_extra")))
     lines.append("")
 
     for fe in fe_list:
@@ -165,14 +165,14 @@ def generate_config(cluster, node=None):
                 f"    default_backend {backends_by_id[fe['default_backend_id']]['name']}"
             )
         if fe.get("extra"):
-            lines.append(_indent_block(fe["extra"]))
+            lines.append(_indent_block(v.no_newline(fe["extra"], "extra")))
         lines.append("")
 
     for be in be_list:
         v.clean_name(be["name"], "Backend-Name")
         lines.append(f"backend {be['name']}")
         lines.append(f"    mode {be['mode']}")
-        lines.append(f"    balance {be['balance']}")
+        lines.append(f"    balance {v.clean_balance(be['balance'], 'balance')}")
         if be.get("check_path") and be["mode"] == "http":
             v.no_newline(be["check_path"], "check_path")
             lines.append(f"    option httpchk GET {be['check_path']}")
@@ -214,7 +214,7 @@ def generate_config(cluster, node=None):
                 parts.append("backup")
             lines.append(" ".join(parts))
         if be.get("extra"):
-            lines.append(_indent_block(be["extra"]))
+            lines.append(_indent_block(v.no_newline(be["extra"], "extra")))
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -8,14 +10,16 @@ from ..services import runtime as runtimesvc
 from .clusters import node_public
 
 router = APIRouter(prefix="/api", tags=["stats"])
+logger = logging.getLogger(__name__)
 
 
 def _probe(node):
     try:
         info = runtimesvc.show_info(node)
         return {"online": True, "info": info}
-    except Exception as exc:
-        return {"online": False, "error": str(exc)}
+    except Exception:
+        logger.exception("Node-Probe fehlgeschlagen für '%s'", node.get("name"))
+        return {"online": False, "error": "Node nicht erreichbar"}
 
 
 @router.get("/overview")
@@ -74,8 +78,9 @@ def server_state(nid: int, body: ServerStateIn):
         if "permission denied" in msg.lower():
             msg = "Runtime-Socket erlaubt keine Statusänderung (stats socket benötigt level admin)"
         raise HTTPException(502, msg)
-    except Exception as exc:
-        raise HTTPException(502, str(exc))
+    except Exception:
+        logger.exception("Server-State-Änderung fehlgeschlagen für Node %s", nid)
+        raise HTTPException(502, "Statusänderung fehlgeschlagen")
 
 
 def _parse_tables(text):
@@ -119,8 +124,9 @@ def clear_table(nid: int, body: TableIn):
         return {"ok": True, "message": out.strip()}
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    except Exception as exc:
-        raise HTTPException(502, str(exc))
+    except Exception:
+        logger.exception("Tabellen-Leerung fehlgeschlagen für Node %s", nid)
+        raise HTTPException(502, "Tabellen-Leerung fehlgeschlagen")
 
 
 def _parse_maps(text):
@@ -154,6 +160,8 @@ def map_entries(nid: int, map_id: str):
     node = dbmod.one("SELECT * FROM nodes WHERE id = ?", (nid,))
     if not node:
         raise HTTPException(404, "Node nicht gefunden")
+    if not map_id.isdigit():
+        raise HTTPException(400, "Ungültige Map-ID")
     try:
         out = runtimesvc.runtime_cmd(node, f"show map #{map_id}")
         entries = []
@@ -195,5 +203,6 @@ def map_entry(nid: int, body: MapEntryIn):
     try:
         out = runtimesvc.runtime_cmd(node, cmd)
         return {"ok": True, "message": out.strip()}
-    except Exception as exc:
-        raise HTTPException(502, str(exc))
+    except Exception:
+        logger.exception("Map-Änderung fehlgeschlagen für Node %s", nid)
+        raise HTTPException(502, "Map-Änderung fehlgeschlagen")
