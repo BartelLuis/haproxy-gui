@@ -1,5 +1,6 @@
 """Zentrale Eingabevalidierung gegen Command-/Config-/Path-Injection."""
 import ipaddress
+import json
 import re
 
 # Erlaubte Zeichensätze (kein Whitespace, keine Shell-Metazeichen)
@@ -38,6 +39,79 @@ def clean_bind_ip(v, f="Bind-IP"):
     if value == "*":
         return value
     return clean_host(value, f)
+
+
+MAX_BIND_IPS = 16
+
+
+def clean_bind_ips(values, f="Bind-Adressen"):
+    """Liste von Bind-Adressen: dedupliziert, begrenzt, einzeln validiert."""
+    if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+        raise ValueError(f"{f}: Liste von Adressen erwartet")
+    cleaned, seen = [], set()
+    for value in values:
+        address = clean_bind_ip(value, f)
+        if address not in seen:
+            seen.add(address)
+            cleaned.append(address)
+    if not cleaned:
+        raise ValueError(f"{f}: mindestens eine Adresse erforderlich")
+    if len(cleaned) > MAX_BIND_IPS:
+        raise ValueError(f"{f}: maximal {MAX_BIND_IPS} Adressen möglich")
+    # '*'/ '::' überlappen jede konkrete Adresse der jeweiligen Familie:
+    # HAProxy würde doppelte Binds auf denselben Port ablehnen.
+    if "*" in cleaned and any(bind_family_of(address) == 4 for address in cleaned):
+        raise ValueError(
+            f"{f}: '*' bindet bereits alle IPv4-Adressen – nicht mit"
+            " konkreten IPv4-Adressen kombinieren"
+        )
+    if "::" in cleaned and any(bind_family_of(address) == 6 for address in cleaned):
+        raise ValueError(
+            f"{f}: '::' bindet bereits alle IPv6-Adressen – nicht mit"
+            " konkreten IPv6-Adressen kombinieren"
+        )
+    return cleaned
+
+
+def bind_family_of(address):
+    """IP-Familie einer konkreten Adresse; Wildcards und Hostnamen ohne Aussage."""
+    if address in ("*", "::"):
+        return None
+    try:
+        return ipaddress.ip_address(address).version
+    except ValueError:
+        return None
+
+
+def bind_mirror(values):
+    """Leitet die Legacy-Spalten bind_ip/bind_family aus der Adressliste ab."""
+    values = values or ["*"]
+    if "*" in values and "::" in values:
+        return "*", "dual"
+    if values[0] == "::":
+        return "*", "ipv6"
+    return values[0], ("ipv6" if bind_family_of(values[0]) == 6 else "ipv4")
+
+
+def resolve_bind_list(row):
+    """Kanonische Bind-Adressen eines Frontends: bind_ips (JSON) vor
+    Legacy-Feldern bind_ip/bind_family."""
+    raw = row.get("bind_ips")
+    if raw:
+        values = json.loads(raw) if isinstance(raw, str) else list(raw)
+        if values:
+            return clean_bind_ips(values)
+    bind_ip = clean_bind_ip(row.get("bind_ip"), "bind_ip")
+    family = row.get("bind_family") or "ipv4"
+    if family not in ("ipv4", "ipv6", "dual"):
+        raise ValueError("Ungültige Bind-Familie")
+    if family == "dual":
+        if bind_ip not in ("*", "::"):
+            raise ValueError("Dual-Stack-Binds benötigen die Wildcard-Adresse '*'")
+        return ["*", "::"]
+    if family == "ipv6" and bind_ip == "*":
+        return ["::"]
+    return [bind_ip]
 
 
 def require_tls_hostname(host, f="Server"):

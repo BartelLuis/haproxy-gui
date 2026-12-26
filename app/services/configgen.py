@@ -80,30 +80,17 @@ def generate_config(cluster, node=None):
 
     for fe in fe_list:
         v.clean_name(fe["name"], "Frontend-Name")
-        bind_ip = v.clean_bind_ip(fe["bind_ip"], "bind_ip")
-        bind_family = fe.get("bind_family") or "ipv4"
-        if bind_family not in ("ipv4", "ipv6", "dual"):
-            raise ValueError(f"Frontend '{fe['name']}': ungültige Bind-Familie")
-        if bind_family == "dual" and bind_ip not in ("*", "::"):
-            raise ValueError(
-                f"Frontend '{fe['name']}': Dual-Stack-Binds benötigen '*'."
-            )
-        if bind_ip != "*":
-            try:
-                address_family = ipaddress.ip_address(bind_ip).version
-            except ValueError:
-                address_family = None
-            if bind_family == "ipv4" and address_family == 6:
-                raise ValueError(f"Frontend '{fe['name']}': IPv4-Bind mit IPv6-Adresse")
-            if bind_family == "ipv6" and address_family == 4:
-                raise ValueError(f"Frontend '{fe['name']}': IPv6-Bind mit IPv4-Adresse")
-        lines.append(f"frontend {fe['name']}")
-        bind_ips = (
-            [("*", False), ("::", True)]
-            if bind_family == "dual"
-            else [("::" if bind_family == "ipv6" and bind_ip == "*" else bind_ip,
-                   bind_family == "ipv6")]
+        # Legacy-Zeilen ohne bind_ips: die IP-Familie der alten Felder trifft
+        # auch Hostnamen (bind_family_of kennt deren Familie nicht) – z. B.
+        # 'bind lb.example.com:443 v6only' darf nicht stillschweigend
+        # sein v6only verlieren.
+        legacy_family = (
+            (fe.get("bind_family") or "ipv4").lower()
+            if not (fe.get("bind_ips") or "").strip()
+            else ""
         )
+        bind_addresses = v.resolve_bind_list(fe)
+        lines.append(f"frontend {fe['name']}")
         cert_names = []
         if fe["use_ssl"]:
             # Eigene Zertifikate zuerst (das erste ist der Standard), dann die der Backends.
@@ -121,8 +108,19 @@ def generate_config(cluster, node=None):
                     f"Frontend '{fe['name']}': {len(cert_names)} Zertifikate,"
                     f" maximal {certmap.MAX_FRONTEND_CERTS} möglich"
                 )
-        for address, ipv6 in bind_ips:
-            bind = f"    bind {address}:{fe['port']}"
+        for address in bind_addresses:
+            family = v.bind_family_of(address)
+            ipv6 = (
+                address == "::"
+                or family == 6
+                or (
+                    family is None
+                    and address != "*"
+                    and legacy_family == "ipv6"
+                )
+            )
+            bind_target = f"[{address}]" if family == 6 else address
+            bind = f"    bind {bind_target}:{fe['port']}"
             if ipv6:
                 bind += " v6only"
             if cert_names:

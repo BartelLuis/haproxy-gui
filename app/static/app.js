@@ -16,6 +16,17 @@
     const value = String(host == null ? "" : host).replace(/^\[|\]$/g, "");
     return `${value.includes(":") ? `[${value}]` : value}:${port}`;
   };
+  const feBindList = (f) => {
+    if (f && f.bind_ips) {
+      try {
+        const list = JSON.parse(f.bind_ips);
+        if (Array.isArray(list) && list.length) return list;
+      } catch {}
+    }
+    if (f && f.bind_family === "dual") return ["*", "::"];
+    if (f && f.bind_family === "ipv6" && (f.bind_ip || "*") === "*") return ["::"];
+    return [(f && f.bind_ip) || "*"];
+  };
   const js = (v) => String(v == null ? "" : v).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 
   async function api(path, method, body) {
@@ -617,9 +628,10 @@
                   return `
                 <tr>
                   <td>${esc(f.name)}</td>
-                  <td>${esc(hostPort(f.bind_family === "dual" ? "*" : f.bind_ip, f.port))} ${
-                    f.bind_family === "dual" ? "(IPv4 + IPv6)" : f.bind_family === "ipv6" ? "(IPv6)" : ""
-                  }</td>
+                  <td>${(() => {
+                    const binds = feBindList(f).map((a) => hostPort(a, f.port));
+                    return esc(binds.join(", ")) + (binds.length > 2 ? ` <span class="muted">(${binds.length} Adressen)</span>` : "");
+                  })()}</td>
                   <td>${esc(f.mode)}</td>
                   <td>${f.use_ssl ? frontendCerts(f) : "-"}</td>
                   <td>${f.rate_limit_requests ? `${f.rate_limit_requests} / ${f.rate_limit_period}s` : "-"}</td>
@@ -696,18 +708,21 @@
       <label>Cluster<select name="cluster_id" id="fe-cluster">${clusterOptions(cid0)}</select></label>
       <div class="row">
         <label>Name<input name="name" required value="${esc(f ? f.name : "")}"></label>
-        <label>Bind-IP<input name="bind_ip" value="${esc(f ? f.bind_ip : "*")}"></label>
-        <label>IP-Familie
-          <select name="bind_family" id="fe-bind-family">
-            <option value="ipv4" ${!f || !f.bind_family || f.bind_family === "ipv4" ? "selected" : ""}>IPv4</option>
-            <option value="ipv6" ${f && f.bind_family === "ipv6" ? "selected" : ""}>IPv6</option>
-            <option value="dual" ${f && f.bind_family === "dual" ? "selected" : ""}>IPv4 + IPv6</option>
-          </select>
-        </label>
         <label style="max-width:110px">Port<input name="port" type="number" required value="${
           f ? f.port : 443
         }"></label>
       </div>
+      <label>Bind-Adressen
+        <select name="bind_ips" id="fe-bind-ips" multiple size="6"></select></label>
+      <div class="row">
+        <label>Eigene Adresse hinzufügen
+          <input id="fe-bind-custom" placeholder="IP oder Hostname, z. B. 10.0.0.5"></label>
+        <button type="button" class="btn sm" id="fe-bind-add" style="align-self:flex-end">+ Hinzufügen</button>
+      </div>
+      <p class="muted">Mehrfachauswahl per Strg-/Cmd-Klick. <code>*</code> bindet alle IPv4-Adressen,
+        <code>::</code> alle IPv6-Adressen. Vorschläge: Keepalived-VIPs – sie müssen auf jedem Node
+        verfügbar sein (z. B. per <code>ip_nonlocal_bind</code>), sonst scheitert das HAProxy-Reload auf
+        den übrigen Nodes. Node-IPs werden nur bei Ein-Node-Clustern angeboten.</p>
       <div class="row">
         <label>Mode
           <select name="mode">
@@ -767,8 +782,68 @@
     );
 
     const backendSel = $("#fe-backend", form);
-    $("#fe-bind-family", form).onchange = (event) => {
-      if (event.target.value === "dual") form.elements.bind_ip.value = "*";
+    const bindSel = $("#fe-bind-ips", form);
+    let selectedBinds = feBindList(f);
+    let bindSuggestions = [];
+    state.bindOptions = {};
+    const renderBindOptions = () => {
+      const suggested = bindSuggestions.map((o) => o.value);
+      bindSel.innerHTML =
+        bindSuggestions
+          .map(
+            (o) =>
+              `<option value="${esc(o.value)}" ${selectedBinds.includes(o.value) ? "selected" : ""}>${esc(o.label)}</option>`
+          )
+          .join("") +
+        selectedBinds
+          .filter((a) => !suggested.includes(a))
+          .map((a) => `<option value="${esc(a)}" selected>${esc(a)}</option>`)
+          .join("");
+    };
+    const syncSelection = () => {
+      const picked = $$("#fe-bind-ips option", form)
+        .filter((o) => o.selected)
+        .map((o) => o.value);
+      selectedBinds = [
+        ...selectedBinds.filter((v) => picked.includes(v)),
+        ...picked.filter((v) => !selectedBinds.includes(v)),
+      ];
+    };
+    bindSel.onchange = syncSelection;
+    const loadBindSuggestions = async () => {
+      const cid = parseInt($("#fe-cluster", form).value, 10);
+      if (state.bindOptions[cid]) {
+        bindSuggestions = state.bindOptions[cid];
+        renderBindOptions();
+        return;
+      }
+      try {
+        const res = await api(`/api/frontends/bind-options?cluster_id=${cid}`);
+        if (parseInt($("#fe-cluster", form).value, 10) !== cid) return;
+        state.bindOptions[cid] = res.addresses;
+        bindSuggestions = res.addresses;
+      } catch {
+        bindSuggestions = [];
+      }
+      renderBindOptions();
+    };
+    const addCustomBind = () => {
+      const input = $("#fe-bind-custom", form);
+      const value = input.value.trim();
+      if (!value) return;
+      syncSelection();
+      if (!selectedBinds.includes(value)) selectedBinds.push(value);
+      input.value = "";
+      renderBindOptions();
+    };
+    renderBindOptions();
+    loadBindSuggestions();
+    $("#fe-bind-add", form).onclick = addCustomBind;
+    $("#fe-bind-custom", form).onkeydown = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addCustomBind();
+      }
     };
     const fillBackends = () => {
       const cid = parseInt($("#fe-cluster", form).value, 10);
@@ -788,6 +863,7 @@
     $("#fe-cluster", form).onchange = () => {
       fillBackends();
       $("#rule-rows", form).innerHTML = "";
+      loadBindSuggestions();
     };
 
     const aclBody = $("#acl-rows", form);
@@ -838,11 +914,16 @@
           condition: $(".rule-cond", tr).value.trim(),
         }))
         .filter((r) => r.backend && r.condition);
+      const pickedBinds = $$("#fe-bind-ips option", form)
+        .filter((o) => o.selected)
+        .map((o) => o.value);
       const body = {
         cluster_id: parseInt(fd.get("cluster_id"), 10),
         name: fd.get("name").trim(),
-        bind_ip: fd.get("bind_ip").trim() || "*",
-        bind_family: fd.get("bind_family"),
+        bind_ips: [
+          ...selectedBinds.filter((v) => pickedBinds.includes(v)),
+          ...pickedBinds.filter((v) => !selectedBinds.includes(v)),
+        ],
         port: parseInt(fd.get("port"), 10),
         mode: fd.get("mode"),
         use_ssl: fd.get("use_ssl") === "on",
