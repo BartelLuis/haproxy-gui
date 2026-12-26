@@ -99,6 +99,8 @@ PROVIDERS = {
             ("CLOUDNS_AUTH_ID", "Auth-ID (normales API-Benutzerkonto)"),
             ("CLOUDNS_SUB_AUTH_ID", "Sub-Auth-ID (alternativ: Reseller-/Sub-User)"),
             ("CLOUDNS_AUTH_PASSWORD", "API-Passwort"),
+            ("CLOUDNS_PROPAGATION_TIMEOUT", "Sekunden bis der Nameserver-Sync abgeschlossen sein muss (leer = lego-Standard 180)"),
+            ("CLOUDNS_POLLING_INTERVAL", "Sekunden zwischen zwei Sync-Statusabfragen (leer = lego-Standard 10)"),
         ],
     },
     "route53": {
@@ -217,6 +219,18 @@ def validate_provider_config(provider, cfg):
             )
         if not cleaned.get("CLOUDNS_AUTH_PASSWORD"):
             raise ValueError("ClouDNS: CLOUDNS_AUTH_PASSWORD erforderlich")
+        for key, low, high in (
+            ("CLOUDNS_PROPAGATION_TIMEOUT", 10, 600),
+            ("CLOUDNS_POLLING_INTERVAL", 1, 120),
+        ):
+            value = cleaned.get(key)
+            if value is None:
+                continue
+            if not value.isdigit() or not low <= int(value) <= high:
+                raise ValueError(
+                    f"ClouDNS: {key} muss eine Anzahl Sekunden"
+                    f" zwischen {low} und {high} sein"
+                )
     return cleaned
 
 

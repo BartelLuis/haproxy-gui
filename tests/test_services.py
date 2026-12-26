@@ -300,9 +300,12 @@ def test_providers_include_cloudns_with_env_order(env):
     providers = certsvc.providers_public()
     assert "cloudns" in providers
     assert providers["cloudns"]["label"] == "ClouDNS"
-    assert [k for k, _ in providers["cloudns"]["env"]] == [
+    assert [k for k, _ in providers["cloudns"]["env"]][:3] == [
         "CLOUDNS_AUTH_ID", "CLOUDNS_SUB_AUTH_ID", "CLOUDNS_AUTH_PASSWORD",
     ]
+    assert {k for k, _ in providers["cloudns"]["env"][3:]} == {
+        "CLOUDNS_PROPAGATION_TIMEOUT", "CLOUDNS_POLLING_INTERVAL",
+    }
 
 
 def test_validate_provider_config_cloudns_requires_id_and_password(env):
@@ -329,6 +332,33 @@ def test_validate_provider_config_cloudns_requires_id_and_password(env):
             "cloudns",
             {"CLOUDNS_AUTH_ID": "1", "CLOUDNS_SUB_AUTH_ID": "2",
              "CLOUDNS_AUTH_PASSWORD": "pw"},
+        )
+
+    # Optionale Sync-Tuning-Keys werden als Sekundenwerte validiert und
+    # durchgereicht.
+    cfg = certsvc.validate_provider_config(
+        "cloudns",
+        {"CLOUDNS_AUTH_ID": "1", "CLOUDNS_AUTH_PASSWORD": "pw",
+         "CLOUDNS_PROPAGATION_TIMEOUT": "600", "CLOUDNS_POLLING_INTERVAL": "15"},
+    )
+    assert cfg["CLOUDNS_PROPAGATION_TIMEOUT"] == "600"
+    assert cfg["CLOUDNS_POLLING_INTERVAL"] == "15"
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("CLOUDNS_PROPAGATION_TIMEOUT", "9000"),
+    ("CLOUDNS_PROPAGATION_TIMEOUT", "abc"),
+    ("CLOUDNS_PROPAGATION_TIMEOUT", "5"),
+    ("CLOUDNS_POLLING_INTERVAL", "0"),
+    ("CLOUDNS_POLLING_INTERVAL", "1;2"),
+])
+def test_validate_provider_config_cloudns_rejects_bad_sync_values(env, key, value):
+    from app.services import certs as certsvc
+
+    with pytest.raises(ValueError, match=key):
+        certsvc.validate_provider_config(
+            "cloudns",
+            {"CLOUDNS_AUTH_ID": "1", "CLOUDNS_AUTH_PASSWORD": "pw", key: value},
         )
 
 
@@ -660,6 +690,7 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
         "CLOUDFLARE_DNS_API_TOKEN": "test-token",
         "CLOUDNS_AUTH_ID": "12345",
         "CLOUDNS_AUTH_PASSWORD": "test-pass",
+        "CLOUDNS_PROPAGATION_TIMEOUT": "600",
         "TECHNITIUM_SERVER": "http://192.0.2.1:5380",
         "TECHNITIUM_TOKEN": "test-token",
     }
@@ -714,6 +745,7 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
     elif provider == "cloudns":
         assert kwargs["env"]["CLOUDNS_AUTH_ID"] == "12345"
         assert kwargs["env"]["CLOUDNS_AUTH_PASSWORD"] == "test-pass"
+        assert kwargs["env"]["CLOUDNS_PROPAGATION_TIMEOUT"] == "600"
         assert "CLOUDNS_SUB_AUTH_ID" not in kwargs["env"]
     else:
         assert kwargs["env"]["EXEC_PATH"]
