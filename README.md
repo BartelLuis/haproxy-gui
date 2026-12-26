@@ -37,9 +37,10 @@ Web-Oberfläche zur Verwaltung von **HAProxy** mit **Multi-Cluster-Support** und
   - **Automatischer Rollback:** Antwortet der Node nach dem Reload nicht mehr, obwohl
     er vorher erreichbar war, wird die vorherige Config automatisch wiederhergestellt
 - **Let's Encrypt via DNS-Validierung** über [lego](https://go-acme.github.io/lego/)
-  (u. a. Cloudflare, Route53, DigitalOcean, **Hetzner Cloud**, Azure, DuckDNS, deSEC, IONOS,
-  netcup, OVH, **Technitium DNS**, **manuelles DNS**)
+  (u. a. Cloudflare, **ClouDNS**, Route53, DigitalOcean, **Hetzner Cloud**, Azure, DuckDNS,
+  deSEC, IONOS, netcup, OVH, **Technitium DNS**, **manuelles DNS**)
   - Wildcard-Zertifikate möglich
+  - **ClouDNS:** Auth-ID (oder Sub-Auth-ID für Reseller-Konten) + API-Passwort
   - **Mehrere Zertifikate pro Frontend (SNI):** HAProxy wählt das passende Zertifikat
     anhand des Hostnamens; Zertifikate lassen sich wie beim Nginx Proxy Manager auch
     direkt einem Backend zuordnen und werden dann von allen SSL-Frontends geladen,

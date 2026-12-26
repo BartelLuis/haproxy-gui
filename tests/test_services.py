@@ -294,6 +294,43 @@ def test_login_rate_limit(env):
     assert auth.login_rate_check(key)  # nach Erfolg wieder frei
 
 
+def test_providers_include_cloudns_with_env_order(env):
+    from app.services import certs as certsvc
+
+    providers = certsvc.providers_public()
+    assert "cloudns" in providers
+    assert providers["cloudns"]["label"] == "ClouDNS"
+    assert [k for k, _ in providers["cloudns"]["env"]] == [
+        "CLOUDNS_AUTH_ID", "CLOUDNS_SUB_AUTH_ID", "CLOUDNS_AUTH_PASSWORD",
+    ]
+
+
+def test_validate_provider_config_cloudns_requires_id_and_password(env):
+    from app.services import certs as certsvc
+
+    with pytest.raises(ValueError, match="CLOUDNS_AUTH_ID oder CLOUDNS_SUB_AUTH_ID"):
+        certsvc.validate_provider_config("cloudns", {"CLOUDNS_AUTH_PASSWORD": "pw"})
+    with pytest.raises(ValueError, match="CLOUDNS_AUTH_PASSWORD"):
+        certsvc.validate_provider_config("cloudns", {"CLOUDNS_AUTH_ID": "1"})
+    with pytest.raises(ValueError, match="Unbekannter Konfigurationsschlüssel"):
+        certsvc.validate_provider_config("cloudns", {"CLOUDNS_EVIL": "x"})
+
+    # Sub-Auth-ID statt Auth-ID (Reseller-Konten) ist ausreichend
+    cfg = certsvc.validate_provider_config(
+        "cloudns",
+        {"CLOUDNS_SUB_AUTH_ID": "sub-1", "CLOUDNS_AUTH_PASSWORD": "pw"},
+    )
+    assert cfg == {"CLOUDNS_SUB_AUTH_ID": "sub-1", "CLOUDNS_AUTH_PASSWORD": "pw"}
+
+    # Beide IDs gleichzeitig werden durchgereicht (lego entscheidet)
+    cfg = certsvc.validate_provider_config(
+        "cloudns",
+        {"CLOUDNS_AUTH_ID": "1", "CLOUDNS_SUB_AUTH_ID": "2",
+         "CLOUDNS_AUTH_PASSWORD": "pw"},
+    )
+    assert cfg["CLOUDNS_AUTH_ID"] == "1" and cfg["CLOUDNS_SUB_AUTH_ID"] == "2"
+
+
 def test_providers_include_technitium_and_manual(env):
     import importlib
     import app.services.certs as certsvc
@@ -472,7 +509,7 @@ def test_acme_settings_defaults_and_persistence(env, acme):
     assert acme.get_acme_settings() == {"dns_resolvers": []}
 
 
-@pytest.mark.parametrize("provider", ["cloudflare", "technitium", "manual"])
+@pytest.mark.parametrize("provider", ["cloudflare", "cloudns", "technitium", "manual"])
 @pytest.mark.parametrize(("renew", "existing_cert"), [(False, False), (True, True), (True, False)])
 @pytest.mark.parametrize(("resolvers", "expected"), [
     (None, ["9.9.9.9:53", "1.1.1.1:53"]),
@@ -486,6 +523,9 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
         acme.save_acme_settings(resolvers)
     config = {
         "CLOUDFLARE_DNS_API_TOKEN": "test-token",
+        "CLOUDNS_AUTH_ID": "12345",
+        "CLOUDNS_SUB_AUTH_ID": "sub-6789",
+        "CLOUDNS_AUTH_PASSWORD": "test-pass",
         "TECHNITIUM_SERVER": "http://192.0.2.1:5380",
         "TECHNITIUM_TOKEN": "test-token",
     }
@@ -527,7 +567,9 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
     assert [cmd[i + 1] for i in resolver_indices] == expected
     assert all(i + 1 < len(cmd) - 1 for i in resolver_indices)
     assert cmd[-1] == ("renew" if renew and existing_cert else "run")
-    assert cmd[cmd.index("--dns") + 1] == ("cloudflare" if provider == "cloudflare" else "exec")
+    assert cmd[cmd.index("--dns") + 1] == (
+        provider if provider in ("cloudflare", "cloudns") else "exec"
+    )
     assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--domains"] == [
         "example.com", "*.example.com"
     ]
@@ -535,6 +577,10 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
     assert "--dns.propagation-disable-ans" not in cmd
     if provider == "cloudflare":
         assert kwargs["env"]["CLOUDFLARE_DNS_API_TOKEN"] == "test-token"
+    elif provider == "cloudns":
+        assert kwargs["env"]["CLOUDNS_AUTH_ID"] == "12345"
+        assert kwargs["env"]["CLOUDNS_SUB_AUTH_ID"] == "sub-6789"
+        assert kwargs["env"]["CLOUDNS_AUTH_PASSWORD"] == "test-pass"
     else:
         assert kwargs["env"]["EXEC_PATH"]
     issued = db.one("SELECT * FROM certificates WHERE id = ?", (cid,))

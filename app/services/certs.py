@@ -22,6 +22,14 @@ PROVIDERS = {
         "label": "Cloudflare",
         "env": [("CLOUDFLARE_DNS_API_TOKEN", "API-Token (Zone DNS Edit)")],
     },
+    "cloudns": {
+        "label": "ClouDNS",
+        "env": [
+            ("CLOUDNS_AUTH_ID", "Auth-ID (normales API-Benutzerkonto)"),
+            ("CLOUDNS_SUB_AUTH_ID", "Sub-Auth-ID (alternativ: Reseller-/Sub-User)"),
+            ("CLOUDNS_AUTH_PASSWORD", "API-Passwort"),
+        ],
+    },
     "route53": {
         "label": "AWS Route53",
         "env": [
@@ -121,6 +129,14 @@ def validate_provider_config(provider, cfg):
                 raise ValueError("TECHNITIUM_TOKEN: nur Buchstaben, Ziffern und ._-: erlaubt")
         if value:
             cleaned[key] = value
+    if provider == "cloudns":
+        # lego akzeptiert genau eine der beiden IDs; das Passwort ist immer Pflicht
+        if not (cleaned.get("CLOUDNS_AUTH_ID") or cleaned.get("CLOUDNS_SUB_AUTH_ID")):
+            raise ValueError(
+                "ClouDNS: CLOUDNS_AUTH_ID oder CLOUDNS_SUB_AUTH_ID erforderlich"
+            )
+        if not cleaned.get("CLOUDNS_AUTH_PASSWORD"):
+            raise ValueError("ClouDNS: CLOUDNS_AUTH_PASSWORD erforderlich")
     return cleaned
 
 
