@@ -1892,8 +1892,22 @@
       <h2>Alerts &amp; Benachrichtigungen</h2>
       <form id="alert-form" class="card">
         <label class="check"><input type="checkbox" name="enabled" ${st.enabled ? "checked" : ""}> Alerts aktiviert</label>
-        <h4>Webhook (Slack / Discord / Mattermost-kompatibel)</h4>
-        <label>Webhook-URL<input name="webhook_url" value="${esc(st.webhook_url)}" placeholder="https://hooks.slack.com/…"></label>
+        <h4>Webhook</h4>
+        <div class="row">
+          <label>Typ
+            <select name="webhook_type">
+              <option value="generic" ${!st.webhook_type || st.webhook_type === "generic" ? "selected" : ""}>Generisch (Discord/Mattermost)</option>
+              <option value="slack" ${st.webhook_type === "slack" ? "selected" : ""}>Slack</option>
+              <option value="telegram" ${st.webhook_type === "telegram" ? "selected" : ""}>Telegram</option>
+            </select></label>
+          <label>Kanal / Chat-ID (optional, Telegram: erforderlich)
+            <input name="webhook_channel" value="${esc(st.webhook_channel || "")}" placeholder="#alerts oder Telegram-Chat-ID"></label>
+        </div>
+        <label>Webhook-URL
+          <input name="webhook_url" value="${esc(st.webhook_url)}"
+            placeholder="https://hooks.slack.com/services/… bzw. https://api.telegram.org/bot<TOKEN>/sendMessage"></label>
+        <p class="muted">Telegram: URL mit Bot-Token und Chat-ID angeben (z. B. <code>@meinkanal</code> oder numerische ID).
+          Slack: Optionaler Kanal-Override, sonst der im Webhook konfigurierte Kanal.</p>
         <h4>E-Mail (SMTP)</h4>
         <div class="row">
           <label>SMTP-Host<input name="smtp_host" value="${esc(st.smtp_host)}"></label>

@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS alert_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     enabled INTEGER DEFAULT 0,
     webhook_url TEXT DEFAULT '',
+    webhook_type TEXT DEFAULT 'generic',
+    webhook_channel TEXT DEFAULT '',
     smtp_host TEXT DEFAULT '',
     smtp_port INTEGER DEFAULT 587,
     smtp_user TEXT DEFAULT '',
@@ -268,6 +270,14 @@ def init_db():
     if "alert_server_down" not in alert_settings_columns:
         db.execute(
             "ALTER TABLE alert_settings ADD COLUMN alert_server_down INTEGER DEFAULT 1"
+        )
+    if "webhook_type" not in alert_settings_columns:
+        db.execute(
+            "ALTER TABLE alert_settings ADD COLUMN webhook_type TEXT DEFAULT 'generic'"
+        )
+    if "webhook_channel" not in alert_settings_columns:
+        db.execute(
+            "ALTER TABLE alert_settings ADD COLUMN webhook_channel TEXT DEFAULT ''"
         )
     keepalived_columns = {
         row["name"] for row in db.execute("PRAGMA table_info(keepalived)").fetchall()

@@ -11,6 +11,8 @@ router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 class AlertSettingsIn(BaseModel):
     enabled: bool = False
     webhook_url: str = ""
+    webhook_type: str = "generic"
+    webhook_channel: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""

@@ -821,3 +821,54 @@ def test_alerting_ignores_offline_nodes_for_server_alerts(env, cluster, monkeypa
     alertsvc._check_once()
     assert called == []  # Node offline -> Statistik wird gar nicht erst abgefragt
     assert all("Server DOWN" not in m for m in sent)
+
+
+def test_webhook_payload_matches_configured_type(env):
+    from app.services import alerting as alertsvc
+
+    generic = alertsvc._webhook_payload({}, "einfach")
+    assert json.loads(generic) == {"text": "einfach"}
+
+    slack = alertsvc._webhook_payload(
+        {"webhook_type": "slack", "webhook_channel": "#ops"}, "moin")
+    assert json.loads(slack) == {"text": "moin", "channel": "#ops"}
+
+    telegram = alertsvc._webhook_payload(
+        {"webhook_type": "telegram", "webhook_channel": "@meinkanal"}, "moin")
+    assert json.loads(telegram) == {"chat_id": "@meinkanal", "text": "moin"}
+
+
+def test_webhook_payload_escapes_json_control_characters(env):
+    from app.services import alerting as alertsvc
+
+    payload = json.loads(
+        alertsvc._webhook_payload({}, 'quote " backslash \\ line\nbreak \t tab')
+    )
+    assert payload["text"] == 'quote " backslash \\ line\nbreak \t tab'
+
+
+def test_webhook_settings_validation(env):
+    from app.services import alerting as alertsvc
+
+    alertsvc.save_settings(
+        {"enabled": 0, "webhook_url": "https://api.telegram.org/bot1: x/sendMessage",
+         "webhook_type": "telegram", "webhook_channel": "@meinkanal"}
+    )
+    st = alertsvc.get_settings()
+    assert st["webhook_type"] == "telegram"
+    assert st["webhook_channel"] == "@meinkanal"
+
+    with pytest.raises(ValueError, match="Chat-ID"):
+        alertsvc.save_settings({"webhook_type": "telegram", "webhook_channel": ""})
+    with pytest.raises(ValueError, match="Webhook-Typ"):
+        alertsvc.save_settings({"webhook_type": "pigeon"})
+    with pytest.raises(ValueError, match="Telegram-Chat-ID"):
+        alertsvc.save_settings(
+            {"webhook_type": "telegram", "webhook_channel": "kein plain name!"})
+    with pytest.raises(ValueError, match="Webhook-Kanal"):
+        alertsvc.save_settings(
+            {"webhook_type": "slack", "webhook_channel": "#bad channel; rm -rf"})
+
+    alertsvc.save_settings(
+        {"enabled": 0, "webhook_type": "slack", "webhook_channel": "#ops"})
+    assert alertsvc.get_settings()["webhook_type"] == "slack"

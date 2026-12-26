@@ -1,4 +1,6 @@
 import asyncio
+import json
+import re
 import smtplib
 import ssl as ssl_mod
 import urllib.parse
@@ -14,6 +16,8 @@ from .validate import clean_webhook_url
 DEFAULTS = {
     "enabled": 0,
     "webhook_url": "",
+    "webhook_type": "generic",
+    "webhook_channel": "",
     "smtp_host": "",
     "smtp_port": 587,
     "smtp_user": "",
@@ -25,6 +29,10 @@ DEFAULTS = {
     "alert_cert_expiry": 1,
     "alert_deploy_fail": 1,
 }
+
+WEBHOOK_TYPES = ("generic", "slack", "telegram")
+RE_TELEGRAM_CHAT = re.compile(r"-?\d{1,20}|@[A-Za-z0-9_]{4,64}")
+RE_SLACK_CHANNEL = re.compile(r"[#@]?[A-Za-z0-9._\-]{1,80}")
 
 
 def get_settings():
@@ -39,6 +47,25 @@ def get_settings():
     return dict(DEFAULTS)
 
 
+def _clean_webhook_settings(data):
+    """Webhook-Typ und Kanal/Chat-ID validieren. Gibt (Typ, Kanal) zurück."""
+    wtype = (data.get("webhook_type") or "generic").strip().lower() or "generic"
+    if wtype not in WEBHOOK_TYPES:
+        raise ValueError(f"Webhook-Typ muss einer von {', '.join(WEBHOOK_TYPES)} sein")
+    channel = (data.get("webhook_channel") or "").strip()
+    if channel:
+        pattern = RE_TELEGRAM_CHAT if wtype == "telegram" else RE_SLACK_CHANNEL
+        if not pattern.fullmatch(channel):
+            if wtype == "telegram":
+                raise ValueError(
+                    "Telegram-Chat-ID: numerische ID oder @kanalname erwartet"
+                )
+            raise ValueError("Webhook-Kanal: nur Buchstaben, Ziffern und ._- erlaubt")
+    elif wtype == "telegram":
+        raise ValueError("Telegram-Webhooks benötigen eine Chat-ID (webhook_channel)")
+    return wtype, channel
+
+
 def save_settings(data):
     from .. import auth
 
@@ -48,13 +75,16 @@ def save_settings(data):
     if data["smtp_pass"]:
         data["smtp_pass"] = auth.encrypt_secret(data["smtp_pass"])
     data["webhook_url"] = clean_webhook_url(data.get("webhook_url", ""))
+    data["webhook_type"], data["webhook_channel"] = _clean_webhook_settings(data)
     dbmod.execute(
-        "INSERT INTO alert_settings (id, enabled, webhook_url, smtp_host, smtp_port,"
-        " smtp_user, smtp_pass, smtp_from, smtp_to, alert_node_down,"
-        " alert_server_down, alert_cert_expiry, alert_deploy_fail)"
-        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO alert_settings (id, enabled, webhook_url, webhook_type,"
+        " webhook_channel, smtp_host, smtp_port, smtp_user, smtp_pass, smtp_from,"
+        " smtp_to, alert_node_down, alert_server_down, alert_cert_expiry,"
+        " alert_deploy_fail)"
+        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,"
-        " webhook_url=excluded.webhook_url, smtp_host=excluded.smtp_host,"
+        " webhook_url=excluded.webhook_url, webhook_type=excluded.webhook_type,"
+        " webhook_channel=excluded.webhook_channel, smtp_host=excluded.smtp_host,"
         " smtp_port=excluded.smtp_port, smtp_user=excluded.smtp_user,"
         " smtp_pass=excluded.smtp_pass, smtp_from=excluded.smtp_from,"
         " smtp_to=excluded.smtp_to, alert_node_down=excluded.alert_node_down,"
@@ -64,6 +94,8 @@ def save_settings(data):
         (
             int(bool(data.get("enabled"))),
             data.get("webhook_url", ""),
+            data["webhook_type"],
+            data["webhook_channel"],
             data.get("smtp_host", ""),
             int(data.get("smtp_port") or 587),
             data.get("smtp_user", ""),
@@ -91,6 +123,20 @@ def _state_set(key, value):
     )
 
 
+def _webhook_payload(st, message):
+    """JSON-Payload passend zum konfigurierten Webhook-Typ."""
+    wtype = (st.get("webhook_type") or "generic").lower()
+    channel = st.get("webhook_channel") or ""
+    if wtype == "telegram":
+        return json.dumps({"chat_id": channel, "text": message}).encode()
+    if wtype == "slack":
+        payload = {"text": message}
+        if channel:
+            payload["channel"] = channel
+        return json.dumps(payload).encode()
+    return json.dumps({"text": message}).encode()
+
+
 def send(message):
     """Sendet eine Benachrichtigung über alle konfigurierten Kanäle."""
     st = get_settings()
@@ -104,9 +150,8 @@ def send(message):
             errors.append("Webhook: nur http/https-URLs werden unterstützt")
         else:
             try:
-                payload = ('{"text": ' + _json_str(message) + "}").encode()
                 req = urllib.request.Request(
-                    url, data=payload,
+                    url, data=_webhook_payload(st, message),
                     headers={"Content-Type": "application/json"},
                 )
                 urllib.request.urlopen(req, timeout=10)
@@ -128,13 +173,6 @@ def send(message):
         except Exception:
             errors.append("SMTP: Versand fehlgeschlagen")
     return errors
-
-
-def _json_str(text):
-    escaped = (
-        text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    )
-    return f'"{escaped}"'
 
 
 def notify_deploy_failure(cluster, node, message):
