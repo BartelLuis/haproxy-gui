@@ -322,13 +322,40 @@ def test_validate_provider_config_cloudns_requires_id_and_password(env):
     )
     assert cfg == {"CLOUDNS_SUB_AUTH_ID": "sub-1", "CLOUDNS_AUTH_PASSWORD": "pw"}
 
-    # Beide IDs gleichzeitig werden durchgereicht (lego entscheidet)
-    cfg = certsvc.validate_provider_config(
-        "cloudns",
-        {"CLOUDNS_AUTH_ID": "1", "CLOUDNS_SUB_AUTH_ID": "2",
-         "CLOUDNS_AUTH_PASSWORD": "pw"},
+    # Beide IDs gleichzeitig sind mehrdeutig (lego ignoriert die Sub-ID)
+    # und werden abgelehnt.
+    with pytest.raises(ValueError, match="nicht beide"):
+        certsvc.validate_provider_config(
+            "cloudns",
+            {"CLOUDNS_AUTH_ID": "1", "CLOUDNS_SUB_AUTH_ID": "2",
+             "CLOUDNS_AUTH_PASSWORD": "pw"},
+        )
+
+
+def test_cloudns_issuance_rejects_legacy_entries_with_both_ids(env, acme, monkeypatch):
+    """Legacy-DB-Einträge mit beiden IDs werden beim Ausstellen laut abgewiesen,
+    statt stillschweigend am falschen Konto zu agieren."""
+    db = env["db"]
+    cid = db.execute(
+        "INSERT INTO certificates (name, domains, dns_provider, provider_config)"
+        " VALUES (?, ?, ?, ?)",
+        ("cloudns-legacy", '["example.com"]', "cloudns",
+         json.dumps({
+             "CLOUDNS_AUTH_ID": "1", "CLOUDNS_SUB_AUTH_ID": "2",
+             "CLOUDNS_AUTH_PASSWORD": "pw",
+         })),
     )
-    assert cfg["CLOUDNS_AUTH_ID"] == "1" and cfg["CLOUDNS_SUB_AUTH_ID"] == "2"
+
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("lego must not start with ambiguous ClouDNS credentials")
+
+    monkeypatch.setattr(acme.subprocess, "run", unexpected_process)
+    monkeypatch.setattr(acme.subprocess, "Popen", unexpected_process)
+
+    acme.issue(cid)
+    cert = db.one("SELECT * FROM certificates WHERE id = ?", (cid,))
+    assert cert["status"] == "error"
+    assert "nur eine Auth-ID" in cert["message"]
 
 
 def test_providers_include_technitium_and_manual(env):
@@ -524,7 +551,6 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
     config = {
         "CLOUDFLARE_DNS_API_TOKEN": "test-token",
         "CLOUDNS_AUTH_ID": "12345",
-        "CLOUDNS_SUB_AUTH_ID": "sub-6789",
         "CLOUDNS_AUTH_PASSWORD": "test-pass",
         "TECHNITIUM_SERVER": "http://192.0.2.1:5380",
         "TECHNITIUM_TOKEN": "test-token",
@@ -579,8 +605,8 @@ def test_acme_uses_dns_resolvers_for_all_issuance_paths(
         assert kwargs["env"]["CLOUDFLARE_DNS_API_TOKEN"] == "test-token"
     elif provider == "cloudns":
         assert kwargs["env"]["CLOUDNS_AUTH_ID"] == "12345"
-        assert kwargs["env"]["CLOUDNS_SUB_AUTH_ID"] == "sub-6789"
         assert kwargs["env"]["CLOUDNS_AUTH_PASSWORD"] == "test-pass"
+        assert "CLOUDNS_SUB_AUTH_ID" not in kwargs["env"]
     else:
         assert kwargs["env"]["EXEC_PATH"]
     issued = db.one("SELECT * FROM certificates WHERE id = ?", (cid,))

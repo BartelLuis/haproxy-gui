@@ -130,8 +130,17 @@ def validate_provider_config(provider, cfg):
         if value:
             cleaned[key] = value
     if provider == "cloudns":
-        # lego akzeptiert genau eine der beiden IDs; das Passwort ist immer Pflicht
-        if not (cleaned.get("CLOUDNS_AUTH_ID") or cleaned.get("CLOUDNS_SUB_AUTH_ID")):
+        # lego priorisiert CLOUDNS_AUTH_ID und ignoriert CLOUDNS_SUB_AUTH_ID,
+        # sobald beide gesetzt sind -> Kombination ablehnen, damit die
+        # gewaehlten Credentials eindeutig sind.
+        auth_id = cleaned.get("CLOUDNS_AUTH_ID")
+        sub_auth_id = cleaned.get("CLOUDNS_SUB_AUTH_ID")
+        if auth_id and sub_auth_id:
+            raise ValueError(
+                "ClouDNS: entweder CLOUDNS_AUTH_ID oder CLOUDNS_SUB_AUTH_ID"
+                " angeben, nicht beide"
+            )
+        if not (auth_id or sub_auth_id):
             raise ValueError(
                 "ClouDNS: CLOUDNS_AUTH_ID oder CLOUDNS_SUB_AUTH_ID erforderlich"
             )
@@ -527,6 +536,21 @@ def issue(cert_id, renew=False):
 
     _set(cert_id, status="issuing", message="")
     cfg = json.loads(cert["provider_config"] or "{}")
+    if (
+        provider == "cloudns"
+        and cfg.get("CLOUDNS_AUTH_ID")
+        and cfg.get("CLOUDNS_SUB_AUTH_ID")
+    ):
+        # Legacy-Eintraege mit beiden IDs: lego wuerde stillschweigend
+        # CLOUDNS_AUTH_ID nutzen -> laut abweisen statt am falschen Konto
+        # zu agieren.
+        _set(
+            cert_id, status="error",
+            message="ClouDNS: nur eine Auth-ID konfigurierbar – bitte entweder"
+                    " CLOUDNS_AUTH_ID oder CLOUDNS_SUB_AUTH_ID im Zertifikat"
+                    " hinterlegen",
+        )
+        return
     cmd = [
         "lego",
         "--accept-tos",
