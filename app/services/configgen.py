@@ -131,6 +131,10 @@ def generate_config(cluster, node=None):
                 )
             lines.append(bind)
         lines.append(f"    mode {fe['mode']}")
+        if fe["mode"] == "tcp":
+            # defaults setzt 'option httplog' – ein TCP-Frontend erbt es,
+            # und HAProxy warnt beim Start (Fallback auf tcplog).
+            lines.append("    option tcplog")
         if fe.get("rate_limit_requests"):
             requests_per_window = int(fe["rate_limit_requests"])
             period = int(fe.get("rate_limit_period") or 10)

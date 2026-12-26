@@ -52,6 +52,19 @@ def test_generate_full(env, cluster):
     assert "server web1 10.0.0.1:8080 check" in cfg
 
 
+def test_generate_tcp_frontend_gets_explicit_tcplog(env, cluster):
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, mode)"
+        " VALUES (?, 'tcp_fe', 8443, 'tcp')",
+        (cluster["cluster"]["id"],),
+    )
+    cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
+    lines = cfg.splitlines()
+    assert "    mode tcp" in lines
+    assert "    option tcplog" in lines
+    assert "    option httplog" not in cfg.split("frontend tcp_fe", 1)[1].split("backend", 1)[0]
+
+
 def test_generate_dual_stack_frontend_binds(env, cluster):
     db = env["db"]
     db.execute(
