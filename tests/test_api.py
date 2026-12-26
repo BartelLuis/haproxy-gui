@@ -217,21 +217,24 @@ def test_frontend_multiple_bind_ips_flow(server):
     cid = requests.post(
         server + "/api/clusters", json={"name": "multi-bind"}, headers=headers
     ).json()["id"]
-    requests.post(
-        server + "/api/nodes",
-        json={"cluster_id": cid, "name": "lb1", "host": "10.99.0.10"},
-        headers=headers,
-    )
+    for name, host in (("lb1", "10.99.0.10"), ("lb2", "10.99.0.11")):
+        requests.post(
+            server + "/api/nodes",
+            json={"cluster_id": cid, "name": name, "host": host},
+            headers=headers,
+        )
     requests.put(
         server + f"/api/clusters/{cid}/keepalived",
         json={"vip": "10.99.0.100\n2001:db8:99::100", "iface": "eth0", "vr_id": 51},
         headers=headers,
     )
+    # Multi-Node-Cluster: Node-IPs werden nicht angeboten (auf dem jeweils
+    # anderen Node nicht bindbar), VIPs und Wildcards schon.
     options = requests.get(
         server + f"/api/frontends/bind-options?cluster_id={cid}", headers=headers
     ).json()["addresses"]
     assert [o["value"] for o in options] == [
-        "*", "::", "10.99.0.100", "2001:db8:99::100", "10.99.0.10",
+        "*", "::", "10.99.0.100", "2001:db8:99::100",
     ]
 
     created = requests.post(
@@ -281,6 +284,66 @@ def test_frontend_multiple_bind_ips_flow(server):
     assert "bind *:80" in cfg
     assert "bind :::80 v6only" in cfg
 
+    # Legacy-Update mit unveränderten Mirror-Feldern: Liste bleibt erhalten
+    preserved = requests.put(
+        server + f"/api/frontends/{fid}",
+        json={
+            "cluster_id": cid,
+            "name": "multi",
+            "bind_ip": "10.99.0.100",
+            "bind_family": "ipv4",
+            "port": 443,
+        },
+        headers=headers,
+    )
+    assert preserved.status_code == 200, preserved.text
+    fe = next(
+        f
+        for f in requests.get(
+            server + f"/api/frontends?cluster_id={cid}", headers=headers
+        ).json()
+        if f["id"] == fid
+    )
+    assert json.loads(fe["bind_ips"]) == ["10.99.0.100", "10.99.0.101", "::"]
+
+    # Legacy-Update, das die Mirror-Felder ändert: Liste wird neu hergeleitet
+    changed = requests.put(
+        server + f"/api/frontends/{fid}",
+        json={
+            "cluster_id": cid,
+            "name": "multi",
+            "bind_ip": "*",
+            "bind_family": "ipv4",
+            "port": 443,
+        },
+        headers=headers,
+    )
+    assert changed.status_code == 200, changed.text
+    fe = next(
+        f
+        for f in requests.get(
+            server + f"/api/frontends?cluster_id={cid}", headers=headers
+        ).json()
+        if f["id"] == fid
+    )
+    assert json.loads(fe["bind_ips"]) == ["*"]
+
+
+def test_frontend_bind_options_single_node_cluster_offers_node_ip(server):
+    headers = _h(_login(server))
+    cid = requests.post(
+        server + "/api/clusters", json={"name": "single-bind"}, headers=headers
+    ).json()["id"]
+    requests.post(
+        server + "/api/nodes",
+        json={"cluster_id": cid, "name": "solo", "host": "10.99.9.10"},
+        headers=headers,
+    )
+    options = requests.get(
+        server + f"/api/frontends/bind-options?cluster_id={cid}", headers=headers
+    ).json()["addresses"]
+    assert [o["value"] for o in options] == ["*", "::", "10.99.9.10"]
+
 
 def test_frontend_bind_ips_validation(server):
     headers = _h(_login(server))
@@ -294,6 +357,8 @@ def test_frontend_bind_ips_validation(server):
     assert create("leer", {"bind_ips": []}).status_code == 400
     assert create("muell", {"bind_ips": ["kein host!"]}).status_code == 400
     assert create("zu-viel", {"bind_ips": [f"10.99.1.{i}" for i in range(17)]}).status_code == 400
+    assert create("overlap4", {"bind_ips": ["*", "10.99.3.1"]}).status_code == 400
+    assert create("overlap6", {"bind_ips": ["::", "2001:db8:99::1"]}).status_code == 400
     res = create("duplikate", {"bind_ips": ["10.99.2.1", "10.99.2.1"]})
     assert res.status_code == 200, res.text
     listed = requests.get(

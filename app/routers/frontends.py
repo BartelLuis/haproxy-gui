@@ -152,12 +152,18 @@ def bind_options(cluster_id: int, user=Depends(auth.require_auth)):
             except ValueError:
                 continue
             add(str(address), f"{address} (Keepalived-VIP)")
-    for node in dbmod.q("SELECT name, host FROM nodes WHERE cluster_id = ?", (cluster_id,)):
+    nodes = dbmod.q("SELECT name, host FROM nodes WHERE cluster_id = ?", (cluster_id,))
+    # Node-IPs nur für Ein-Node-Cluster anbieten: ein Frontend bindet auf jedem
+    # Node des Clusters – auf den übrigen wäre eine fremde Node-IP nicht
+    # vorhanden und das HAProxy-Reload würde fehlschlagen. VIPs sind davon
+    # ausgenommen, sie wandern über Keepalived zwischen den Nodes.
+    if len(nodes) == 1:
         try:
-            address = ipaddress.ip_address(node["host"])
+            node_address = ipaddress.ip_address(nodes[0]["host"])
         except ValueError:
-            continue
-        add(str(address), f"{address} (Node {node['name']})")
+            node_address = None
+        if node_address is not None:
+            add(str(node_address), f"{node_address} (Node {nodes[0]['name']})")
     return {"addresses": addresses}
 
 
@@ -201,8 +207,22 @@ def create_frontend(body: FrontendIn, user=Depends(auth.require_auth)):
 
 @router.put("/{fid}")
 def update_frontend(fid: int, body: FrontendIn, user=Depends(auth.require_auth)):
-    if not dbmod.one("SELECT id FROM frontends WHERE id = ?", (fid,)):
+    row = dbmod.one("SELECT * FROM frontends WHERE id = ?", (fid,))
+    if not row:
         raise HTTPException(404, "Frontend nicht gefunden")
+    if (
+        body.bind_ips is None
+        and row["bind_ip"] == body.bind_ip
+        and (row["bind_family"] or "ipv4") == body.bind_family
+    ):
+        # Legacy-Client sendet die unveränderten Mirror-Felder: die gespeicherte
+        # Adressliste bleibt erhalten, sonst würde sie stillschweigend geleert.
+        try:
+            stored = json.loads(row["bind_ips"] or "null")
+        except ValueError:
+            stored = None
+        if isinstance(stored, list) and stored:
+            body.bind_ips = stored
     cert_ids = _cert_ids(body, fid)
     _validate(body, cert_ids)
     dbmod.execute(

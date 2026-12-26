@@ -720,7 +720,9 @@
         <button type="button" class="btn sm" id="fe-bind-add" style="align-self:flex-end">+ Hinzufügen</button>
       </div>
       <p class="muted">Mehrfachauswahl per Strg-/Cmd-Klick. <code>*</code> bindet alle IPv4-Adressen,
-        <code>::</code> alle IPv6-Adressen. Vorschläge: Keepalived-VIPs und Node-IPs des Clusters.</p>
+        <code>::</code> alle IPv6-Adressen. Vorschläge: Keepalived-VIPs – sie müssen auf jedem Node
+        verfügbar sein (z. B. per <code>ip_nonlocal_bind</code>), sonst scheitert das HAProxy-Reload auf
+        den übrigen Nodes. Node-IPs werden nur bei Ein-Node-Clustern angeboten.</p>
       <div class="row">
         <label>Mode
           <select name="mode">
@@ -781,46 +783,67 @@
 
     const backendSel = $("#fe-backend", form);
     const bindSel = $("#fe-bind-ips", form);
-    const selectedBinds = feBindList(f);
+    let selectedBinds = feBindList(f);
     let bindSuggestions = [];
-    state.bindOptions = state.bindOptions || {};
+    state.bindOptions = {};
     const renderBindOptions = () => {
-      const custom = selectedBinds.filter((a) => !bindSuggestions.some((o) => o.value === a));
+      const suggested = bindSuggestions.map((o) => o.value);
       bindSel.innerHTML =
         bindSuggestions
           .map(
             (o) =>
-              `<option value="${esc(o.value)}" ${selectedBinds.includes(o.value) ? "selected" : ""}>${esc(
-                o.label
-              )}</option>`
+              `<option value="${esc(o.value)}" ${selectedBinds.includes(o.value) ? "selected" : ""}>${esc(o.label)}</option>`
           )
           .join("") +
-        custom
+        selectedBinds
+          .filter((a) => !suggested.includes(a))
           .map((a) => `<option value="${esc(a)}" selected>${esc(a)}</option>`)
           .join("");
     };
+    const syncSelection = () => {
+      const picked = $$("#fe-bind-ips option", form)
+        .filter((o) => o.selected)
+        .map((o) => o.value);
+      selectedBinds = [
+        ...selectedBinds.filter((v) => picked.includes(v)),
+        ...picked.filter((v) => !selectedBinds.includes(v)),
+      ];
+    };
+    bindSel.onchange = syncSelection;
     const loadBindSuggestions = async () => {
       const cid = parseInt($("#fe-cluster", form).value, 10);
-      if (!state.bindOptions[cid]) {
-        try {
-          state.bindOptions[cid] = (
-            await api(`/api/frontends/bind-options?cluster_id=${cid}`)
-          ).addresses;
-        } catch {
-          state.bindOptions[cid] = [];
-        }
+      if (state.bindOptions[cid]) {
+        bindSuggestions = state.bindOptions[cid];
+        renderBindOptions();
+        return;
       }
-      bindSuggestions = state.bindOptions[cid] || [];
+      try {
+        const res = await api(`/api/frontends/bind-options?cluster_id=${cid}`);
+        if (parseInt($("#fe-cluster", form).value, 10) !== cid) return;
+        state.bindOptions[cid] = res.addresses;
+        bindSuggestions = res.addresses;
+      } catch {
+        bindSuggestions = [];
+      }
       renderBindOptions();
     };
-    loadBindSuggestions();
-    $("#fe-bind-add", form).onclick = () => {
+    const addCustomBind = () => {
       const input = $("#fe-bind-custom", form);
       const value = input.value.trim();
       if (!value) return;
+      syncSelection();
       if (!selectedBinds.includes(value)) selectedBinds.push(value);
       input.value = "";
       renderBindOptions();
+    };
+    renderBindOptions();
+    loadBindSuggestions();
+    $("#fe-bind-add", form).onclick = addCustomBind;
+    $("#fe-bind-custom", form).onkeydown = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addCustomBind();
+      }
     };
     const fillBackends = () => {
       const cid = parseInt($("#fe-cluster", form).value, 10);
@@ -891,12 +914,16 @@
           condition: $(".rule-cond", tr).value.trim(),
         }))
         .filter((r) => r.backend && r.condition);
+      const pickedBinds = $$("#fe-bind-ips option", form)
+        .filter((o) => o.selected)
+        .map((o) => o.value);
       const body = {
         cluster_id: parseInt(fd.get("cluster_id"), 10),
         name: fd.get("name").trim(),
-        bind_ips: $$("#fe-bind-ips option", form)
-          .filter((o) => o.selected)
-          .map((o) => o.value),
+        bind_ips: [
+          ...selectedBinds.filter((v) => pickedBinds.includes(v)),
+          ...pickedBinds.filter((v) => !selectedBinds.includes(v)),
+        ],
         port: parseInt(fd.get("port"), 10),
         mode: fd.get("mode"),
         use_ssl: fd.get("use_ssl") === "on",

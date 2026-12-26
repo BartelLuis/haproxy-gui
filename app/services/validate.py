@@ -58,6 +58,18 @@ def clean_bind_ips(values, f="Bind-Adressen"):
         raise ValueError(f"{f}: mindestens eine Adresse erforderlich")
     if len(cleaned) > MAX_BIND_IPS:
         raise ValueError(f"{f}: maximal {MAX_BIND_IPS} Adressen möglich")
+    # '*'/ '::' überlappen jede konkrete Adresse der jeweiligen Familie:
+    # HAProxy würde doppelte Binds auf denselben Port ablehnen.
+    if "*" in cleaned and any(bind_family_of(address) == 4 for address in cleaned):
+        raise ValueError(
+            f"{f}: '*' bindet bereits alle IPv4-Adressen – nicht mit"
+            " konkreten IPv4-Adressen kombinieren"
+        )
+    if "::" in cleaned and any(bind_family_of(address) == 6 for address in cleaned):
+        raise ValueError(
+            f"{f}: '::' bindet bereits alle IPv6-Adressen – nicht mit"
+            " konkreten IPv6-Adressen kombinieren"
+        )
     return cleaned
 
 

@@ -92,18 +92,19 @@ def test_generate_frontend_multiple_bind_addresses_with_ssl(env, cluster):
     fid = env["db"].execute(
         "INSERT INTO frontends (cluster_id, name, port, use_ssl, bind_ips)"
         " VALUES (?, 'https-multi', 443, 1, ?)",
-        (cluster["cluster"]["id"], json.dumps(["10.0.0.5", "2001:db8::5", "*"])),
+        (cluster["cluster"]["id"], json.dumps(["10.0.0.5", "2001:db8::5", "10.0.0.7"])),
     )
     certmap.save_frontend_certs(fid, cert_ids)
     node = dict(cluster["node"], cert_dir="/etc/haproxy/certs")
     cfg = configgen.generate_config(cluster["cluster"], node)
-    # Jede Adresse bekommt die vollständige SSL-Konfiguration
+    # Jede Adresse bekommt die vollständige SSL-Konfiguration, Reihenfolge wie gespeichert
     assert _bind_lines(cfg) == [
         "bind 10.0.0.5:443 ssl crt /etc/haproxy/certs/multi.example.com.crt"
         " alpn h2,http1.1",
         "bind [2001:db8::5]:443 v6only ssl crt /etc/haproxy/certs/multi.example.com.crt"
         " alpn h2,http1.1",
-        "bind *:443 ssl crt /etc/haproxy/certs/multi.example.com.crt alpn h2,http1.1",
+        "bind 10.0.0.7:443 ssl crt /etc/haproxy/certs/multi.example.com.crt"
+        " alpn h2,http1.1",
     ]
 
 
@@ -115,6 +116,34 @@ def test_generate_frontend_legacy_bind_fields_still_render(env, cluster):
     )
     cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
     assert "    bind 10.0.0.9:8080" in cfg
+
+
+def test_generate_frontend_legacy_ipv6_hostname_keeps_v6only(env, cluster):
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, bind_ip, bind_family)"
+        " VALUES (?, 'legacy-v6-host', 443, 'lb.example.com', 'ipv6')",
+        (cluster["cluster"]["id"],),
+    )
+    cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
+    assert "    bind lb.example.com:443 v6only" in cfg
+
+
+def test_generate_frontend_rejects_overlapping_wildcard(env, cluster):
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, bind_ips)"
+        " VALUES (?, 'overlap-v4', 443, ?)",
+        (cluster["cluster"]["id"], json.dumps(["*", "10.0.0.5"])),
+    )
+    with pytest.raises(ValueError, match="IPv4"):
+        configgen.generate_config(cluster["cluster"], cluster["node"])
+    env["db"].execute("DELETE FROM frontends WHERE name = 'overlap-v4'")
+    env["db"].execute(
+        "INSERT INTO frontends (cluster_id, name, port, bind_ips)"
+        " VALUES (?, 'overlap-v6', 443, ?)",
+        (cluster["cluster"]["id"], json.dumps(["::", "2001:db8::5"])),
+    )
+    with pytest.raises(ValueError, match="IPv6"):
+        configgen.generate_config(cluster["cluster"], cluster["node"])
 
 
 def test_generate_ipv6_aware_frontend_rate_limit(env, cluster):
