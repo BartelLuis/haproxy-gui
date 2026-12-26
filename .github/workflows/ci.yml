@@ -91,6 +91,24 @@ jobs:
           echo "$INFO" | grep -q '"ok":true'
           echo "HAProxy-Node online – Container-Smoke-Test bestanden"
 
+      - name: lego-CLI-Flags im Image prüfen
+        run: |
+          set -e
+          HELP=$(docker run --rm --entrypoint lego haproxy-gui:test run --help 2>&1)
+          echo "$HELP"
+          for flag in --accept-tos --path --email --dns.resolvers; do
+            echo "$HELP" | grep -q -- "$flag" || {
+              echo "FEHLER: Flag $flag fehlt in 'lego run --help'"; exit 1; }
+          done
+          echo "$HELP" | grep -Eq -- '-d,|--domains' || {
+            echo "FEHLER: keine Domain-Option (-d/--domains) gefunden"; exit 1; }
+          MIGRATE_HELP=$(docker run --rm --entrypoint lego haproxy-gui:test migrate --help 2>&1 || true)
+          if echo "$MIGRATE_HELP" | grep -q 'migrate'; then
+            echo "lego migrate verfügbar"
+          else
+            echo "Hinweis: keine migrate-Unterstützung (lego v4) – OK"
+          fi
+
       - name: Container-Logs bei Fehler
         if: failure()
         run: docker logs hg || true
