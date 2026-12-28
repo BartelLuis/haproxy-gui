@@ -167,7 +167,7 @@ def generate_config(cluster, node=None):
                 f"    default_backend {backends_by_id[fe['default_backend_id']]['name']}"
             )
         if fe.get("extra"):
-            lines.append(_indent_block(v.no_newline(fe["extra"], "extra")))
+            lines.append(_indent_block(v.clean_config_block(fe["extra"], "extra")))
         lines.append("")
 
     for be in be_list:
@@ -216,7 +216,7 @@ def generate_config(cluster, node=None):
                 parts.append("backup")
             lines.append(" ".join(parts))
         if be.get("extra"):
-            lines.append(_indent_block(v.no_newline(be["extra"], "extra")))
+            lines.append(_indent_block(v.clean_config_block(be["extra"], "extra")))
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

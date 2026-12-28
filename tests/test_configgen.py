@@ -52,6 +52,38 @@ def test_generate_full(env, cluster):
     assert "server web1 10.0.0.1:8080 check" in cfg
 
 
+def test_generate_backend_and_frontend_multiline_extra(env, cluster):
+    db = env["db"]
+    be_id = _make_backend_cluster(env, cluster["cluster"])
+    db.execute(
+        "UPDATE backends SET extra = ? WHERE id = ?",
+        ("http-response set-header X-A a\nhttp-response set-header X-B b", be_id),
+    )
+    db.execute(
+        "INSERT INTO frontends (cluster_id, name, port, default_backend_id, extra)"
+        " VALUES (?, 'fe-extra', 443, ?, ?)",
+        (
+            cluster["cluster"]["id"],
+            be_id,
+            "http-response add-header X-C c\nhttp-request del-header X-D",
+        ),
+    )
+    cfg = configgen.generate_config(cluster["cluster"], cluster["node"])
+    assert "    http-response set-header X-A a\n    http-response set-header X-B b" in cfg
+    assert "    http-response add-header X-C c\n    http-request del-header X-D" in cfg
+
+
+def test_generate_rejects_section_keyword_in_stored_extra(env, cluster):
+    db = env["db"]
+    db.execute(
+        "INSERT INTO backends (cluster_id, name, extra)"
+        " VALUES (?, 'evil-be', ?)",
+        (cluster["cluster"]["id"], "http-response set-header X-A a\nbackend evil"),
+    )
+    with pytest.raises(ValueError, match="Sektions-Keyword"):
+        configgen.generate_config(cluster["cluster"], cluster["node"])
+
+
 def test_generate_tcp_frontend_gets_explicit_tcplog(env, cluster):
     env["db"].execute(
         "INSERT INTO frontends (cluster_id, name, port, mode)"

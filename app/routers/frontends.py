@@ -80,7 +80,7 @@ def _validate(body: FrontendIn, cert_ids: list[int]):
                 if body.bind_family == "ipv6" and address_family == 4:
                     raise ValueError("IPv6-Binds benötigen eine IPv6-Adresse")
             body.bind_ips = v.resolve_bind_list(body.model_dump())
-        v.no_newline(body.extra, "extra")
+        body.extra = v.clean_config_block(body.extra, "extra")
         for acl in body.acls:
             v.clean_name(acl.get("name", ""), "ACL-Name")
             v.no_newline(acl.get("criterion", ""), "ACL-Kriterium")

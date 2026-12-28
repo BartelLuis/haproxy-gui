@@ -1074,7 +1074,7 @@
           "laden diese Zertifikate automatisch und liefern sie passend zum Hostnamen (SNI) aus."
       )}
       <h4>Zusätzliche Zeilen</h4>
-      <textarea name="extra" rows="2" placeholder="z. B. option forwardfor">${esc(
+      <textarea name="extra" rows="4" placeholder="eine Direktive pro Zeile, z. B.&#10;option forwardfor&#10;http-response set-header X-Frame-Options SAMEORIGIN">${esc(
         b ? b.extra : ""
       )}</textarea>`
     );
