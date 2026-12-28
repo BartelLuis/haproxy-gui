@@ -57,7 +57,7 @@ def _validate(body: BackendIn):
         v.clean_name(body.name, "Backend-Name")
         v.no_newline(body.check_path, "check_path")
         v.no_newline(body.check_expect, "check_expect")
-        v.no_newline(body.extra, "extra")
+        body.extra = v.clean_config_block(body.extra, "extra")
         for server in body.servers:
             if not 1 <= server.port <= 65535:
                 raise ValueError(

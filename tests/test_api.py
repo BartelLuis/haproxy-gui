@@ -368,6 +368,55 @@ def test_frontend_bind_ips_validation(server):
     assert json.loads(fe["bind_ips"]) == ["10.99.2.1"]
 
 
+def test_backend_and_frontend_accept_multiline_extra(server):
+    headers = _h(_login(server))
+    cid = requests.get(server + "/api/clusters", headers=headers).json()[0]["id"]
+
+    created = requests.post(
+        server + "/api/backends",
+        json={
+            "cluster_id": cid,
+            "name": "header-be",
+            "servers": [{"name": "web1", "host": "10.0.0.1", "port": 8080}],
+            "extra": "http-response set-header X-A a\nhttp-response set-header X-B b",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 200, created.text
+    cfg = requests.get(server + f"/api/clusters/{cid}/config", headers=headers).text
+    assert "    http-response set-header X-A a" in cfg
+    assert "    http-response set-header X-B b" in cfg
+
+    fe = requests.post(
+        server + "/api/frontends",
+        json={
+            "cluster_id": cid,
+            "name": "header-fe",
+            "bind_ips": ["*"],
+            "port": 8443,
+            "extra": "http-request add-header X-C c\nhttp-response del-header X-D",
+        },
+        headers=headers,
+    )
+    assert fe.status_code == 200, fe.text
+    cfg = requests.get(server + f"/api/clusters/{cid}/config", headers=headers).text
+    assert "    http-request add-header X-C c" in cfg
+    assert "    http-response del-header X-D" in cfg
+
+    injected = requests.post(
+        server + "/api/backends",
+        json={
+            "cluster_id": cid,
+            "name": "evil-be",
+            "servers": [],
+            "extra": "http-response set-header X-A a\nbackend evil\n  bind *:8080",
+        },
+        headers=headers,
+    )
+    assert injected.status_code == 400
+    assert "Sektions-Keyword" in injected.json()["detail"]
+
+
 def test_backend_update_rejects_invalid_server_host_without_mutation(server):
     token = _login(server)
     headers = _h(token)
